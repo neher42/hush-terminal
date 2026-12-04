@@ -5,6 +5,7 @@ mod colors;
 mod element;
 mod icons;
 mod keys;
+mod native_tooltip;
 mod panes;
 mod popup;
 mod prompt;

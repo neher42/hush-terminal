@@ -20,11 +20,13 @@ use hush_core::pty::PtyManager;
 use crate::actions::*;
 use crate::colors::{Palette, DARK, LIGHT};
 use crate::icons::Icon;
+use crate::native_tooltip;
+use crate::native_tooltip::native_tooltip;
 use crate::panes::Pane;
 use crate::settings::{Appearance, CurrentSettings, Settings, SettingsFile, DEFAULT_FONT_SIZE};
 use crate::settings_panel::{self, PanelState};
 use crate::sidebar::{self, ContextMenu, PathCommand, Sidebar, SidebarEvent};
-use crate::tabs::{NativeWindow, TABBING_ID};
+use crate::tabs::{self, NativeWindow, TABBING_ID};
 use crate::ui::{self, UI_FONT};
 use crate::view::{Look, TerminalEvent, TerminalView};
 
@@ -114,6 +116,9 @@ pub struct Workspace {
     menu: Option<ContextMenu>,
     toast: Option<(SharedString, Task<()>)>,
     system_dark: bool,
+    /// While this window, alone in its tab bar, is moved by its title bar: to see
+    /// where it is let go.
+    watching_move: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -152,6 +157,7 @@ impl Workspace {
             // gpui updates it when tabs open, close or move: the tab bar may have come
             // or gone, and the title bar leaves room for it.
             cx.observe_global::<SystemWindowTabController>(|_, cx| cx.notify()),
+            cx.observe_window_bounds(window, |ws, window, cx| ws.window_moved(window, cx)),
             cx.observe_global::<CurrentSettings>(|ws, cx| {
                 let settings = cx.global::<CurrentSettings>().0.clone();
                 ws.apply_settings(settings, cx);
@@ -171,6 +177,7 @@ impl Workspace {
             menu: None,
             toast: None,
             system_dark,
+            watching_move: false,
             _subscriptions: subscriptions,
         };
         // Closing with the window's close button: the other tabs drop this one.
@@ -502,6 +509,39 @@ impl Workspace {
         }
     }
 
+    /// A lone window let go over another window's title bar joins its tab bar.
+    /// macOS only takes a tab dropped on a tab bar, and hides the tab bar of a
+    /// window with one tab, so two lone windows couldn't otherwise be put together.
+    fn window_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.watching_move || !tabs::left_button_down() {
+            return;
+        }
+        let Some(native) = NativeWindow::of(window).filter(|native| native.tab_count() == 1) else {
+            return;
+        };
+        self.watching_move = true;
+        let size = native.size();
+        cx.spawn(async move |ws, cx| {
+            // macOS moves the window and keeps the mouse to itself until let go.
+            while tabs::left_button_down() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+            }
+            let _ = ws.update(cx, |ws, _| ws.watching_move = false);
+            // Moved, not resized from an edge.
+            if native.size() != size || native.tab_count() != 1 {
+                return;
+            }
+            if let Some(target) = native.other_title_bar_under_pointer() {
+                target.add_tab(&native);
+                native.activate();
+                let _ = cx.update(refresh_windows);
+            }
+        })
+        .detach();
+    }
+
     /// The tab's title and folder, in the middle of the title bar.
     fn render_title(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
@@ -530,6 +570,8 @@ impl Workspace {
         let p = self.palette();
         let (title_bar, tab_bar) =
             NativeWindow::of(window).map_or((32., 0.), |native| native.title_bar_heights());
+        // The tab bar would cover gpui's tooltips, which open under the pointer.
+        native_tooltip::begin_frame(window);
         let row = div()
             .flex_none()
             .h(px(title_bar))
@@ -540,7 +582,8 @@ impl Workspace {
             .pr(px(8.))
             .child(
                 ui::icon_button("toggle-sidebar", Icon::Sidebar, false, p)
-                    .tooltip(ui::tooltip("Folder tree  ⌘B", p))
+                    .relative()
+                    .child(native_tooltip("Folder tree  ⌘B"))
                     .on_click(cx.listener(|ws, _, window, cx| {
                         ws.update_settings(|s| s.sidebar_visible = !s.sidebar_visible, window, cx)
                     })),
@@ -550,20 +593,23 @@ impl Workspace {
             .when(tab_bar == 0., |row| {
                 row.child(
                     ui::icon_button("new-tab", Icon::Plus, false, p)
-                        .tooltip(ui::tooltip("New tab  ⌘T", p))
+                        .relative()
+                        .child(native_tooltip("New tab  ⌘T"))
                         .on_click(cx.listener(|ws, _, window, cx| ws.new_tab(&NewTab, window, cx))),
                 )
             })
             .child(
                 ui::icon_button("split", Icon::Split, false, p)
-                    .tooltip(ui::tooltip("Split  ⌘D", p))
+                    .relative()
+                    .child(native_tooltip("Split  ⌘D"))
                     .on_click(
                         cx.listener(|ws, _, window, cx| ws.split(Axis::Horizontal, window, cx)),
                     ),
             )
             .child(
                 ui::icon_button("copy-path", Icon::Copy, false, p)
-                    .tooltip(ui::tooltip("Copy path  ⌘⇧C", p))
+                    .relative()
+                    .child(native_tooltip("Copy path  ⌘⇧C"))
                     .on_click(cx.listener(|ws, _, window, cx| ws.copy_path(&CopyPath, window, cx))),
             );
         div()

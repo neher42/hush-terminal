@@ -14,8 +14,10 @@ use gpui::Window;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{msg_send, sel, MainThreadMarker, Message};
-use objc2_app_kit::{NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask};
-use objc2_foundation::NSRect;
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+};
+use objc2_foundation::{NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// Windows with this identifier can share a tab bar.
@@ -71,7 +73,7 @@ pub fn use_native_tabs(new_tab: impl Fn(NativeWindow) + 'static) {
     }
 }
 
-fn ns_view(window: &Window) -> Option<&NSView> {
+pub fn ns_view(window: &Window) -> Option<&NSView> {
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
     else {
         return None;
@@ -89,6 +91,11 @@ fn appkit(what: &str, call: impl FnOnce()) {
     }
 }
 
+/// Whether the left mouse button is down, wherever the pointer is.
+pub fn left_button_down() -> bool {
+    NSEvent::pressedMouseButtons() & 1 == 1
+}
+
 /// The AppKit window behind a gpui window: one tab.
 #[derive(Clone, PartialEq)]
 pub struct NativeWindow(Retained<NSWindow>);
@@ -96,6 +103,42 @@ pub struct NativeWindow(Retained<NSWindow>);
 impl NativeWindow {
     pub fn of(window: &Window) -> Option<Self> {
         ns_view(window)?.window().map(Self)
+    }
+
+    fn is_hush(&self) -> bool {
+        self.0.tabbingIdentifier().to_string() == TABBING_ID
+    }
+
+    /// How many tabs the window's tab bar has.
+    pub fn tab_count(&self) -> usize {
+        self.0.tabbedWindows().map_or(1, |tabs| tabs.count())
+    }
+
+    pub fn size(&self) -> NSSize {
+        self.0.frame().size
+    }
+
+    /// The frontmost other Hush window whose title bar or tab bar is under the
+    /// pointer. None when something else is in front of them there.
+    pub fn other_title_bar_under_pointer(&self) -> Option<Self> {
+        let point = NSEvent::mouseLocation();
+        let app = NSApplication::sharedApplication(MainThreadMarker::new()?);
+        for window in app.orderedWindows() {
+            let frame = window.frame();
+            let inside = point.x >= frame.origin.x
+                && point.x <= frame.origin.x + frame.size.width
+                && point.y >= frame.origin.y
+                && point.y <= frame.origin.y + frame.size.height;
+            let window = Self(window);
+            if !inside || !window.0.isVisible() || window.same_group(self) {
+                continue;
+            }
+            let (title_bar, tab_bar) = window.title_bar_heights();
+            let top = frame.origin.y + frame.size.height;
+            let in_title_bar = point.y >= top - f64::from(title_bar + tab_bar);
+            return (window.is_hush() && in_title_bar).then_some(window);
+        }
+        None
     }
 
     fn same_group(&self, other: &Self) -> bool {
