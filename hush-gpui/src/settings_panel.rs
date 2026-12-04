@@ -205,6 +205,9 @@ pub fn render(state: PanelState, cx: &mut Context<Workspace>) -> AnyElement {
         .id("settings-backdrop")
         .absolute()
         .inset_0()
+        // Keep the terminal underneath from showing its text cursor or reacting to the mouse.
+        .occlude()
+        .cursor_default()
         .flex()
         .items_center()
         .justify_center()

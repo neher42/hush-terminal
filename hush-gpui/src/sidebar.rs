@@ -729,6 +729,8 @@ pub fn render_menu(
             .child(
                 div()
                     .min_w(px(180.))
+                    .occlude()
+                    .cursor_default()
                     .p(px(4.))
                     .border_1()
                     .border_color(rgb(palette.line))
