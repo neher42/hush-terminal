@@ -1,14 +1,14 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::Point;
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Hyperlink;
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use hush_core::events::{OscScanner, ShellEvent};
@@ -86,6 +86,7 @@ struct Parser {
     parser: Processor,
     scanner: OscScanner,
     block: u64,
+    history: Arc<History>,
 }
 
 impl Parser {
@@ -97,7 +98,12 @@ impl Parser {
         let mut term = self.term.lock();
         let mut done = 0;
         for (end, event) in markers {
-            self.parser.advance(&mut *term, &bytes[done..end]);
+            advance(
+                &mut self.parser,
+                &mut term,
+                &self.history,
+                &bytes[done..end],
+            );
             done = end;
             tag_next(&mut term, &event, &mut self.block);
             let _ = self.tx.unbounded_send(Output::Shell(Marker {
@@ -106,7 +112,7 @@ impl Parser {
                 block: self.block,
             }));
         }
-        self.parser.advance(&mut *term, &bytes[done..]);
+        advance(&mut self.parser, &mut term, &self.history, &bytes[done..]);
         // A program that starts a synchronized update and never ends it shouldn't
         // freeze the screen.
         if self
@@ -116,6 +122,7 @@ impl Parser {
             .is_some_and(|deadline| deadline <= Instant::now())
         {
             self.parser.stop_sync(&mut *term);
+            self.history.changed(&term);
         }
         drop(term);
         if !self.awake.swap(true, Ordering::AcqRel) {
@@ -140,9 +147,113 @@ fn tag_next(term: &mut Term<Listener>, event: &ShellEvent, block: &mut u64) {
     term.grid_mut().cursor.template.set_hyperlink(link);
 }
 
+/// The most bytes parsed before `History` looks at the grid again. Few enough
+/// lines can scroll in that many that its anchor row can't travel all the way
+/// round the scrollback ring and come back looking unmoved.
+const TRACK_EVERY: usize = 4096;
+
+pub(crate) fn advance<T: EventListener>(
+    parser: &mut Processor,
+    term: &mut Term<T>,
+    history: &History,
+    bytes: &[u8],
+) {
+    for chunk in bytes.chunks(TRACK_EVERY) {
+        parser.advance(term, chunk);
+        history.changed(term);
+    }
+}
+
+/// Gives every row of the main screen a number that stays the same while output
+/// pushes it up into the scrollback, so search results stay put. Ghostty tracks
+/// "pins" into its page list for this; alacritty has no such thing, but it never
+/// reallocates a row when scrolling, only rotates the ring of rows. So the
+/// address of a row's cells identifies it, and finding where the newest history
+/// row went says exactly how many lines scrolled in.
+///
+/// Everything here is written and read with the terminal lock held.
+#[derive(Default)]
+pub struct History {
+    /// Lines that have scrolled into the main screen's history.
+    scrolled: AtomicU64,
+    /// Bumped when rows can't be followed any more (resize, cleared history), so
+    /// numbers handed out before mean nothing.
+    epoch: AtomicU64,
+    /// Bumped on every change to the grid.
+    generation: AtomicU64,
+    /// The newest history row of the main screen when it was last looked at.
+    anchor: AtomicUsize,
+}
+
+impl History {
+    pub(crate) fn changed<T>(&self, term: &Term<T>) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            // The main screen is put away and can't change until it's back.
+            return;
+        }
+        let grid = term.grid();
+        let lines = grid.history_size();
+        let anchor = self.anchor.load(Ordering::Relaxed);
+        let moved = if anchor == 0 {
+            // There was no history; all of it is new.
+            Some(lines)
+        } else {
+            (0..lines).find(|&n| row_id(term, Line(-1 - n as i32)) == anchor)
+        };
+        match moved {
+            Some(n) => {
+                self.scrolled.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            None => {
+                self.epoch.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let newest = if lines > 0 { row_id(term, Line(-1)) } else { 0 };
+        self.anchor.store(newest, Ordering::Relaxed);
+    }
+
+    /// The grid was rebuilt (resized and reflowed): start numbering again.
+    pub(crate) fn reset<T>(&self, term: &Term<T>) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        let alt = term.mode().contains(TermMode::ALT_SCREEN);
+        let newest = if !alt && term.grid().history_size() > 0 {
+            row_id(term, Line(-1))
+        } else {
+            0
+        };
+        self.anchor.store(newest, Ordering::Relaxed);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// The number of the screen's first line (`Line(0)`); row `Line(n)` is number
+    /// `base + n`. The alternate screen has no history and starts at 0.
+    pub fn base<T>(&self, term: &Term<T>) -> i64 {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            0
+        } else {
+            self.scrolled.load(Ordering::Relaxed) as i64
+        }
+    }
+}
+
+/// Identifies a row by where its cells live. Only compared, never followed.
+fn row_id<T>(term: &Term<T>, line: Line) -> usize {
+    &term.grid()[line][Column(0)] as *const _ as usize
+}
+
 /// A shell session: the PTY, and the grid its output is parsed into.
 pub struct Terminal {
     pub term: Arc<FairMutex<Term<Listener>>>,
+    pub history: Arc<History>,
     pty: Arc<PtyManager>,
     id: u32,
     /// Parses what Hush itself draws (the command line), separate from the shell's
@@ -165,6 +276,7 @@ impl Terminal {
             Listener(tx.clone()),
         )));
         let awake = Arc::new(AtomicBool::new(false));
+        let history = Arc::new(History::default());
         let mut parser = Parser {
             term: Arc::clone(&term),
             tx,
@@ -172,6 +284,7 @@ impl Terminal {
             parser: Processor::new(),
             scanner: OscScanner::default(),
             block: 0,
+            history: Arc::clone(&history),
         };
         let exit = parser.tx.clone();
         let id = pty.spawn(
@@ -188,6 +301,7 @@ impl Terminal {
         )?;
         let terminal = Self {
             term,
+            history,
             pty,
             id,
             local: Processor::new(),
@@ -228,7 +342,12 @@ impl Terminal {
         let template = &mut term.grid_mut().cursor.template;
         let shell_link = template.hyperlink();
         template.set_hyperlink(link);
-        self.local.advance(&mut *term, sequence.as_bytes());
+        advance(
+            &mut self.local,
+            &mut term,
+            &self.history,
+            sequence.as_bytes(),
+        );
         term.grid_mut().cursor.template.set_hyperlink(shell_link);
     }
 
@@ -241,7 +360,10 @@ impl Terminal {
             return;
         }
         self.size = size;
-        self.term.lock().resize(size);
+        let mut term = self.term.lock();
+        term.resize(size);
+        self.history.reset(&term);
+        drop(term);
         let _ = self.pty.resize(self.id, size.cols, size.rows);
     }
 }

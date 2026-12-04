@@ -23,7 +23,7 @@ use hush_core::history::read_zsh_history;
 use hush_core::pty::PtyManager;
 use hush_editor::{resolve_key, Key};
 
-use crate::actions::{Clear, Copy, Cut, Paste, SelectAll};
+use crate::actions::{Clear, Copy, Cut, HideFind, Paste, SelectAll};
 use crate::block_bar::{self, BlockAction};
 use crate::blocks::{self, Block, BlockLog};
 use crate::colors::Palette;
@@ -31,6 +31,7 @@ use crate::element::{Geometry, TerminalElement};
 use crate::keys::{self, Mods};
 use crate::popup;
 use crate::prompt::{Env, PromptEditor, Submitted};
+use crate::search_bar::{Marks, SearchBar};
 use crate::terminal::{GridSize, Marker, Output, Terminal};
 
 const PADDING: f32 = 8.0;
@@ -92,6 +93,8 @@ pub struct TerminalView {
     redraw_fallback: Option<Task<()>>,
     /// Runs once the first prompt is ready (`hush-gpui --run "command"`).
     pending_run: Option<String>,
+    /// The find bar, while it's open.
+    pub(crate) search: Option<SearchBar>,
 }
 
 impl TerminalView {
@@ -162,6 +165,7 @@ impl TerminalView {
             scroll_remainder: 0.0,
             redraw_fallback: None,
             pending_run: run,
+            search: None,
         }
     }
 
@@ -400,8 +404,13 @@ impl TerminalView {
         self.notice_timer = Some((id, hide));
     }
 
+    /// What to highlight for the find bar.
+    pub(crate) fn search_marks(&self) -> Option<Marks> {
+        self.search.as_ref()?.marks()
+    }
+
     /// Finds the block under the mouse. Returns whether it changed.
-    fn update_hover(&mut self) -> bool {
+    pub(crate) fn update_hover(&mut self) -> bool {
         let hovered = self.mouse.and_then(|position| {
             let (point, _) = self.point_at(position)?;
             let term = self.terminal.term.lock();
@@ -417,9 +426,20 @@ impl TerminalView {
         changed
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let m = &keystroke.modifiers;
+
+        // Like Ghostty, Esc closes the find bar, even from the terminal.
+        if self.search.is_some()
+            && keystroke.key == "escape"
+            && !self.prompt.menu_open()
+            && !(m.control || m.alt || m.shift || m.platform)
+        {
+            self.hide_find(&HideFind, window, cx);
+            cx.stop_propagation();
+            return;
+        }
 
         if self.prompt.is_active() {
             let key = Key {
@@ -652,6 +672,9 @@ impl TerminalView {
                 .term
                 .lock()
                 .scroll_display(Scroll::Delta(lines));
+            if let Some(search) = &self.search {
+                search.view_scrolled();
+            }
         }
         self.update_hover();
         cx.notify();
@@ -711,7 +734,7 @@ impl TerminalView {
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl Render for TerminalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("terminal")
             .size_full()
@@ -725,6 +748,11 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::clear))
+            .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(Self::find_selection))
+            .on_action(cx.listener(Self::hide_find))
+            .on_action(cx.listener(Self::find_next))
+            .on_action(cx.listener(Self::find_previous))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
@@ -735,7 +763,8 @@ impl Render for TerminalView {
                     .relative()
                     .size_full()
                     .child(TerminalElement { view: cx.entity() })
-                    .children(self.render_block_bar(cx)),
+                    .children(self.render_block_bar(cx))
+                    .children(self.render_search_bar(window, cx)),
             )
             .children(self.render_popup(cx))
     }

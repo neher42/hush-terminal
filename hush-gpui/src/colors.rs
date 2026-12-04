@@ -107,6 +107,13 @@ impl Palette {
         hsla(self.cursor)
     }
 
+    /// Ghostty's default search colors (`search-background`,
+    /// `search-selected-background`, both with black text), in either theme.
+    pub fn search_match(&self, selected: bool) -> (Hsla, Hsla) {
+        let background = if selected { 0xf2a57e } else { 0xffe082 };
+        (hsla(0x000000), hsla(background))
+    }
+
     fn named(&self, named: NamedColor) -> u32 {
         let index = named as usize;
         if index < 16 {

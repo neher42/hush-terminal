@@ -20,10 +20,13 @@ pub enum Icon {
     Plus,
     Sidebar,
     Split,
+    ChevronUp,
+    ChevronDown,
+    Close,
 }
 
 impl Icon {
-    const ALL: [Icon; 15] = [
+    const ALL: [Icon; 18] = [
         Icon::Copy,
         Icon::Command,
         Icon::Rerun,
@@ -39,6 +42,9 @@ impl Icon {
         Icon::Plus,
         Icon::Sidebar,
         Icon::Split,
+        Icon::ChevronUp,
+        Icon::ChevronDown,
+        Icon::Close,
     ];
 
     pub fn path(self) -> &'static str {
@@ -58,6 +64,9 @@ impl Icon {
             Icon::Plus => "icons/plus.svg",
             Icon::Sidebar => "icons/sidebar.svg",
             Icon::Split => "icons/split.svg",
+            Icon::ChevronUp => "icons/chevron-up.svg",
+            Icon::ChevronDown => "icons/chevron-down.svg",
+            Icon::Close => "icons/close.svg",
         }
     }
 
@@ -88,6 +97,9 @@ impl Icon {
             Icon::Split => {
                 r#"<rect x="2" y="3" width="12" height="10" rx="1.6"/><path d="M8 3v10"/>"#
             }
+            Icon::ChevronUp => r#"<path d="M3.5 10 8 5.5l4.5 4.5"/>"#,
+            Icon::ChevronDown => r#"<path d="M3.5 6 8 10.5 12.5 6"/>"#,
+            Icon::Close => r#"<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>"#,
         }
     }
 

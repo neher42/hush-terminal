@@ -2600,6 +2600,7 @@ dependencies = [
  "hush-complete",
  "hush-core",
  "hush-editor",
+ "memchr",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

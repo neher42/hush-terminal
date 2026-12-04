@@ -1,4 +1,7 @@
+use std::ops::Range;
+
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use gpui::{
     fill, point, px, relative, size, App, Bounds, Element, ElementId, Entity, Font, FontWeight,
@@ -6,6 +9,7 @@ use gpui::{
     TextRun, UnderlineStyle, Window,
 };
 
+use crate::search::ScreenKey;
 use crate::terminal::GridSize;
 use crate::view::TerminalView;
 
@@ -110,7 +114,14 @@ impl Element for TerminalElement {
             ..font.clone()
         };
         let default_bg = Color::Named(NamedColor::Background);
-        let term = self.view.read(cx).terminal.term.clone();
+        let (term, history, marks) = {
+            let view = self.view.read(cx);
+            (
+                view.terminal.term.clone(),
+                view.terminal.history.clone(),
+                view.search_marks(),
+            )
+        };
         let term = term.lock();
         let content = term.renderable_content();
         let offset = content.display_offset as i32;
@@ -118,6 +129,29 @@ impl Element for TerminalElement {
         let cursor_shape = content.cursor.shape;
         let selection = content.selection;
         let selection_color = palette.selection();
+
+        // Search matches on each row: the columns they cover, and whether it's the
+        // selected match (listed last, so it wins where they overlap).
+        let mut found: Vec<Vec<(Range<u16>, bool)>> = vec![Vec::new(); rows as usize];
+        let screen = if term.mode().contains(TermMode::ALT_SCREEN) {
+            ScreenKey::Alternate
+        } else {
+            ScreenKey::Primary
+        };
+        if let Some(marks) = marks.filter(|marks| marks.key == screen) {
+            // Row number of the top row on screen.
+            let top = history.base(&term) - i64::from(offset);
+            let all = marks.matches.iter().map(|m| (m, false));
+            for (highlight, selected) in all.chain(marks.selected.iter().map(|m| (m, true))) {
+                let first = (highlight.start.row - top).max(0);
+                let last = (highlight.end.row - top).min(i64::from(rows) - 1);
+                for row in first..=last {
+                    if let Some(columns) = highlight.columns_on(top + row, cols) {
+                        found[row as usize].push((columns, selected));
+                    }
+                }
+            }
+        }
 
         let mut rows_text: Vec<(String, Vec<TextRun>)> =
             vec![(String::new(), Vec::new()); rows as usize];
@@ -164,7 +198,15 @@ impl Element for TerminalElement {
             if selection.is_some_and(|s| s.contains(indexed.point)) {
                 selections.push((cell_bounds, selection_color));
             }
-            if bg != default_bg {
+            let column = indexed.point.column.0 as u16;
+            let search = found[row as usize]
+                .iter()
+                .rev()
+                .find(|(columns, _)| columns.contains(&column))
+                .map(|&(_, selected)| palette.search_match(selected));
+            if let Some((_, background)) = search {
+                backgrounds.push((cell_bounds, background));
+            } else if bg != default_bg {
                 backgrounds.push((cell_bounds, palette.resolve(bg)));
             }
             // alacritty keeps tabs in the grid (for copying); they occupy a normal cell.
@@ -173,7 +215,7 @@ impl Element for TerminalElement {
             } else {
                 cell.c
             };
-            let color = palette.resolve(fg);
+            let color = search.map_or_else(|| palette.resolve(fg), |(text, _)| text);
             let is_bold = cell.flags.contains(Flags::BOLD);
             let underline = cell
                 .flags

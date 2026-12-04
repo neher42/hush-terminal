@@ -9,6 +9,8 @@ mod native_tooltip;
 mod panes;
 mod popup;
 mod prompt;
+mod search;
+mod search_bar;
 mod settings;
 mod settings_panel;
 mod sidebar;
