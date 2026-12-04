@@ -1,4 +1,5 @@
-//! The window: title bar with tabs, the sidebar and the active tab's terminals.
+//! A window, which is one tab: the title bar, the sidebar and the terminals.
+//! Tabs are macOS window tabs, in macOS's tab bar (see tabs.rs).
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -8,8 +9,9 @@ use std::time::Duration;
 
 use gpui::{
     div, point, prelude::*, px, rgb, size, App, Axis, Bounds, ClipboardItem, Context, DisplayId,
-    Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Pixels, Point, SharedString,
-    Subscription, Task, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
+    Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels, Point, SharedString, Size, Subscription,
+    SystemWindowTabController, Task, TitlebarOptions, Window, WindowAppearance, WindowBounds,
+    WindowOptions,
 };
 use hush_complete::paths::display_path;
 use hush_complete::HistoryStore;
@@ -22,20 +24,14 @@ use crate::panes::Pane;
 use crate::settings::{Appearance, CurrentSettings, Settings, SettingsFile, DEFAULT_FONT_SIZE};
 use crate::settings_panel::{self, PanelState};
 use crate::sidebar::{self, ContextMenu, PathCommand, Sidebar, SidebarEvent};
+use crate::tabs::{NativeWindow, TABBING_ID};
 use crate::ui::{self, UI_FONT};
 use crate::view::{Look, TerminalEvent, TerminalView};
 
-const TITLEBAR_HEIGHT: f32 = 40.;
 /// Room for the traffic lights.
 const TRAFFIC_LIGHTS: f32 = 78.;
 const TOAST_TIME: Duration = Duration::from_millis(1600);
-
-struct Tab {
-    panes: Pane,
-    /// The terminal that gets the keyboard, and whose folder the window shows.
-    focused: Entity<TerminalView>,
-}
-
+const WINDOW_SIZE: Size<Pixels> = size(px(1100.), px(700.));
 /// What all windows share. The settings themselves are the `CurrentSettings` global.
 #[derive(Clone)]
 pub struct Shared {
@@ -45,25 +41,27 @@ pub struct Shared {
     pub history: Rc<RefCell<HistoryStore>>,
 }
 
-/// A window's top left corner on a display, relative to that display.
-pub struct Place {
-    display: Option<DisplayId>,
-    origin: Point<Pixels>,
+/// Where a new window goes.
+pub enum Place {
+    /// Centered on the main display.
+    Centered,
+    /// At these bounds on a display.
+    At {
+        display: Option<DisplayId>,
+        bounds: Bounds<Pixels>,
+    },
+    /// As the tab after this window's tab.
+    TabOf(NativeWindow),
 }
 
-/// Opens a window at `place`, or centered on the main display. Its first tab runs a
-/// shell in `cwd`, running `run` at the first prompt.
-pub fn open_window(
-    shared: Shared,
-    cwd: String,
-    run: Option<String>,
-    place: Option<Place>,
-    cx: &mut App,
-) {
-    let extent = size(px(1100.), px(700.));
-    let (display, bounds) = match place {
-        Some(Place { display, origin }) => (display, Bounds::new(origin, extent)),
-        None => (None, Bounds::centered(None, extent, cx)),
+/// Opens a window at `place`. It runs a shell in `cwd`, running `run` at the
+/// first prompt. Every window is a tab: macOS groups them into tab bars.
+pub fn open_window(shared: Shared, cwd: String, run: Option<String>, place: Place, cx: &mut App) {
+    let (display, bounds, group) = match place {
+        Place::Centered => (None, Bounds::centered(None, WINDOW_SIZE, cx), None),
+        Place::At { display, bounds } => (display, bounds, None),
+        // macOS sizes and places a tab like the rest of its group.
+        Place::TabOf(group) => (None, Bounds::centered(None, WINDOW_SIZE, cx), Some(group)),
     };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -72,21 +70,41 @@ pub fn open_window(
         titlebar: Some(TitlebarOptions {
             title: Some("Hush".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(13.))),
+            traffic_light_position: None,
         }),
+        // A new tab shows up once it is in its tab bar, not as a window first.
+        show: group.is_none(),
+        tabbing_identifier: Some(TABBING_ID.into()),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
-        cx.new(|cx| Workspace::new(shared, cwd, run, window, cx))
-    })
-    .expect("failed to open the window");
+    let handle = cx
+        .open_window(options, |window, cx| {
+            cx.new(|cx| Workspace::new(shared, cwd, run, window, cx))
+        })
+        .expect("failed to open the window");
+    if let Some(group) = group {
+        // Outside of any update, which drawing needs (see draw_now).
+        cx.spawn(async move |cx| {
+            let Ok(Some(tab)) = handle.update(cx, |_, window, _| NativeWindow::of(window)) else {
+                return;
+            };
+            // Drawn while still hidden, so the tab never shows up empty.
+            tab.draw_now();
+            group.add_tab(&tab);
+            tab.activate();
+            let _ = cx.update(refresh_windows);
+        })
+        .detach();
+    }
 }
 
+/// One window, which is one tab: the sidebar and the terminals, split or not.
 pub struct Workspace {
     shared: Shared,
     home: String,
-    tabs: Vec<Tab>,
-    active: usize,
+    panes: Pane,
+    /// The terminal that gets the keyboard, and whose folder the window shows.
+    focused: Entity<TerminalView>,
     sidebar: Entity<Sidebar>,
     /// This window's copy of `CurrentSettings`, to see what changed.
     settings: Settings,
@@ -129,17 +147,23 @@ impl Workspace {
                 if window.is_window_active() && ws.settings_focus.is_some() {
                     ws.check_permission(cx);
                 }
+                cx.notify();
             }),
+            // gpui updates it when tabs open, close or move: the tab bar may have come
+            // or gone, and the title bar leaves room for it.
+            cx.observe_global::<SystemWindowTabController>(|_, cx| cx.notify()),
             cx.observe_global::<CurrentSettings>(|ws, cx| {
                 let settings = cx.global::<CurrentSettings>().0.clone();
                 ws.apply_settings(settings, cx);
             }),
         ];
+        let look = look_for(&settings, system_dark);
+        let (focused, panes) = Self::new_terminal(&shared, look, &cwd, run, window, cx);
         let mut workspace = Self {
             shared,
             home,
-            tabs: Vec::new(),
-            active: 0,
+            panes,
+            focused,
             sidebar,
             settings,
             settings_focus: None,
@@ -149,7 +173,12 @@ impl Workspace {
             system_dark,
             _subscriptions: subscriptions,
         };
-        workspace.open_tab(&cwd, run, window, cx);
+        // Closing with the window's close button: the other tabs drop this one.
+        window.on_window_should_close(cx, |_, cx| {
+            refresh_windows(cx);
+            true
+        });
+        workspace.focus_pane(workspace.focused.clone(), window, cx);
         workspace
     }
 
@@ -158,76 +187,68 @@ impl Workspace {
     }
 
     fn look(&self) -> Look {
-        Look {
-            font: gpui::font(self.settings.font.family()),
-            font_size: px(self.settings.font_size),
-            palette: self.palette(),
-        }
+        look_for(&self.settings, self.system_dark)
     }
 
     fn active_view(&self) -> &Entity<TerminalView> {
-        &self.tabs[self.active].focused
+        &self.focused
     }
 
     fn new_terminal(
-        &mut self,
+        shared: &Shared,
+        look: Look,
         cwd: &str,
         run: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Entity<TerminalView>, Pane) {
-        let (pty, history) = (self.shared.pty.clone(), self.shared.history.clone());
-        let look = self.look();
+        let (pty, history) = (shared.pty.clone(), shared.history.clone());
         let view = cx.new(|cx| TerminalView::new(pty, cwd, history, look, run, cx));
         let events = cx.subscribe_in(&view, window, Self::on_terminal_event);
         (view.clone(), Pane::terminal(view, events))
     }
 
-    fn open_tab(
-        &mut self,
-        cwd: &str,
-        run: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (focused, panes) = self.new_terminal(cwd, run, window, cx);
-        self.tabs.push(Tab { panes, focused });
-        self.activate(self.tabs.len() - 1, window, cx);
+    /// Opens a tab after this one, in `cwd`.
+    fn open_tab(&mut self, cwd: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let place = match NativeWindow::of(window) {
+            Some(group) => Place::TabOf(group),
+            None => Place::Centered,
+        };
+        open_window(self.shared.clone(), cwd.to_owned(), None, place, cx);
     }
 
     /// Opens a terminal in the same folder next to the focused one.
     fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.active_view().clone();
+        let target = self.focused.clone();
         let cwd = target.read(cx).cwd().to_owned();
-        let (view, pane) = self.new_terminal(&cwd, None, window, cx);
-        let tab = &mut self.tabs[self.active];
-        tab.panes.split(&target, axis, pane);
+        let look = self.look();
+        let (view, pane) = Self::new_terminal(&self.shared, look, &cwd, None, window, cx);
+        self.panes.split(&target, axis, pane);
         self.focus_pane(view, window, cx);
     }
 
-    /// Closes one terminal, and its tab when it was the last one there.
+    /// Closes one terminal, and the tab with its last one.
     fn close_pane(
         &mut self,
         view: &Entity<TerminalView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.tabs.iter().position(|tab| tab.panes.contains(view)) else {
-            return;
-        };
-        let tab = &mut self.tabs[index];
-        let order = tab.panes.views();
-        if !tab.panes.remove(view) {
-            self.close_tab(index, window, cx);
+        if !self.panes.contains(view) {
             return;
         }
-        if &tab.focused == view {
+        let order = self.panes.views();
+        if !self.panes.remove(view) {
+            // macOS selects the next tab; the app quits with its last window.
+            window.remove_window();
+            refresh_windows(cx);
+            return;
+        }
+        if &self.focused == view {
             // The terminal before it takes the focus, or the next one when it was first.
             let at = order.iter().position(|v| v == view).unwrap_or(0);
-            tab.focused = order[if at > 0 { at - 1 } else { 1 }].clone();
-        }
-        if index == self.active {
-            self.activate(index, window, cx);
+            let next = order[if at > 0 { at - 1 } else { 1 }].clone();
+            self.focus_pane(next, window, cx);
         } else {
             cx.notify();
         }
@@ -239,57 +260,30 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tabs[self.active].focused = view;
-        self.activate(self.active, window, cx);
+        self.focused = view;
+        window.focus(self.focused.read(cx).focus_handle());
+        self.location_changed(window, cx);
     }
 
     fn cycle_panes(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let views = self.tabs[self.active].panes.views();
+        let views = self.panes.views();
         let len = views.len();
         if len > 1 {
-            let at = views
-                .iter()
-                .position(|v| v == self.active_view())
-                .unwrap_or(0);
+            let at = views.iter().position(|v| v == &self.focused).unwrap_or(0);
             let next = if forward { at + 1 } else { at + len - 1 };
             self.focus_pane(views[next % len].clone(), window, cx);
         }
-    }
-
-    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
-            return;
-        }
-        self.tabs.remove(index);
-        if self.tabs.is_empty() {
-            // Closing the last tab closes the window, as in a browser; the app quits
-            // with its last window.
-            window.remove_window();
-            return;
-        }
-        // Like browsers: the tab to the right takes its place, or the new last tab.
-        let active = if index < self.active {
-            self.active - 1
-        } else {
-            self.active.min(self.tabs.len() - 1)
-        };
-        self.activate(active, window, cx);
-    }
-
-    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
-            return;
-        }
-        self.active = index;
-        window.focus(self.active_view().read(cx).focus_handle());
-        self.location_changed(window, cx);
     }
 
     /// The active tab moved to another folder, or a different tab became active.
     fn location_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.active_view().read(cx);
         let cwd = view.cwd().to_owned();
-        window.set_window_title(&format!("{} — Hush", view.title()));
+        let title = view.title();
+        if window.window_title() != title {
+            // Also the tab's name in the tab bar.
+            window.set_window_title(&title);
+        }
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_cwd(&cwd, cx));
         cx.notify();
@@ -345,7 +339,7 @@ impl Workspace {
                 view.update(cx, |view, cx| view.insert_path(path, *is_dir, cx))
             }
             PathCommand::Open(path) => view.update(cx, |view, cx| view.open_folder(path, cx)),
-            PathCommand::OpenInNewTab(path) => self.open_tab(path, None, window, cx),
+            PathCommand::OpenInNewTab(path) => self.open_tab(path, window, cx),
             PathCommand::Copy(path) => self.copy(path.clone(), format!("Copied {path}"), cx),
             PathCommand::TogglePin(path) => {
                 let path = path.clone();
@@ -400,7 +394,7 @@ impl Workspace {
 
     fn apply_look(&mut self, cx: &mut Context<Self>) {
         let look = self.look();
-        for view in self.tabs.iter().flat_map(|tab| tab.panes.views()) {
+        for view in self.panes.views() {
             view.update(cx, |view, cx| view.set_look(look.clone(), cx));
         }
         self.sidebar.update(cx, |sidebar, cx| {
@@ -454,16 +448,28 @@ impl Workspace {
         .detach();
     }
 
-    fn cycle(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let len = self.tabs.len();
-        if len > 1 {
-            let next = if forward {
-                self.active + 1
-            } else {
-                self.active + len - 1
-            };
-            self.activate(next % len, window, cx);
+    /// Shows the tab `pick` chooses from this window's tabs and the index of this one.
+    fn select_tab(
+        &mut self,
+        pick: impl FnOnce(usize, usize) -> usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = window.tabbed_windows().unwrap_or_default();
+        let this = window.window_handle().window_id();
+        let Some(at) = tabs.iter().position(|tab| tab.id == this) else {
+            return;
+        };
+        if let Some(tab) = tabs.get(pick(at, tabs.len())).filter(|tab| tab.id != this) {
+            let _ = tab
+                .handle
+                .update(cx, |_, window, _| window.activate_window());
         }
+    }
+
+    fn cycle(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let pick = |at, len| (if forward { at + 1 } else { at + len - 1 }) % len;
+        self.select_tab(pick, window, cx);
     }
 
     /// ⌘1–⌘8 pick a tab, ⌘9 the last one, as in browsers.
@@ -490,26 +496,23 @@ impl Workspace {
             .ok()
             .filter(|n| (1..=9).contains(n))
         {
-            let index = if n == 9 { self.tabs.len() - 1 } else { n - 1 };
-            self.activate(index, window, cx);
+            let pick = |_, len: usize| if n == 9 { len - 1 } else { n - 1 };
+            self.select_tab(pick, window, cx);
             cx.stop_propagation();
         }
     }
 
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tab's title and folder, in the middle of the title bar.
+    fn render_title(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
-        let middle = if self.tabs.len() > 1 {
-            self.render_tabs(cx).into_any_element()
-        } else {
-            let view = self.active_view().read(cx);
-            let title = view.title();
-            let place = display_path(view.cwd(), &self.home);
+        let view = self.active_view().read(cx);
+        let title = view.title();
+        let place = display_path(view.cwd(), &self.home);
+        div().flex_1().min_w_0().flex().justify_center().child(
             div()
-                .id("title")
-                .flex_1()
                 .min_w_0()
                 .flex()
-                .justify_center()
+                .items_center()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .child(
@@ -518,28 +521,23 @@ impl Workspace {
                         .text_color(rgb(p.secondary))
                         .child(title.clone()),
                 )
-                .when(place != title, |el| el.child(format!(" — {place}")))
-                .on_click(|event, window, _| {
-                    if event.click_count() == 2 {
-                        window.titlebar_double_click();
-                    }
-                })
-                .into_any_element()
-        };
-        div()
+                .when(place != title, |el| el.child(format!(" — {place}"))),
+        )
+    }
+
+    /// The title bar, and room for macOS's tab bar under it when there are tabs.
+    fn render_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let (title_bar, tab_bar) =
+            NativeWindow::of(window).map_or((32., 0.), |native| native.title_bar_heights());
+        let row = div()
             .flex_none()
-            .h(px(TITLEBAR_HEIGHT))
+            .h(px(title_bar))
             .flex()
             .items_center()
             .gap(px(6.))
             .pl(px(TRAFFIC_LIGHTS))
             .pr(px(8.))
-            .bg(rgb(p.chrome))
-            .border_b_1()
-            .border_color(rgb(p.line))
-            .font_family(UI_FONT)
-            .text_size(px(12.5))
-            .text_color(rgb(p.muted))
             .child(
                 ui::icon_button("toggle-sidebar", Icon::Sidebar, false, p)
                     .tooltip(ui::tooltip("Folder tree  ⌘B", p))
@@ -547,12 +545,15 @@ impl Workspace {
                         ws.update_settings(|s| s.sidebar_visible = !s.sidebar_visible, window, cx)
                     })),
             )
-            .child(middle)
-            .child(
-                ui::icon_button("new-tab", Icon::Plus, false, p)
-                    .tooltip(ui::tooltip("New tab  ⌘T", p))
-                    .on_click(cx.listener(|ws, _, window, cx| ws.new_tab(&NewTab, window, cx))),
-            )
+            .child(self.render_title(cx))
+            // The tab bar has its own new tab button.
+            .when(tab_bar == 0., |row| {
+                row.child(
+                    ui::icon_button("new-tab", Icon::Plus, false, p)
+                        .tooltip(ui::tooltip("New tab  ⌘T", p))
+                        .on_click(cx.listener(|ws, _, window, cx| ws.new_tab(&NewTab, window, cx))),
+                )
+            })
             .child(
                 ui::icon_button("split", Icon::Split, false, p)
                     .tooltip(ui::tooltip("Split  ⌘D", p))
@@ -564,92 +565,28 @@ impl Workspace {
                 ui::icon_button("copy-path", Icon::Copy, false, p)
                     .tooltip(ui::tooltip("Copy path  ⌘⇧C", p))
                     .on_click(cx.listener(|ws, _, window, cx| ws.copy_path(&CopyPath, window, cx))),
-            )
-    }
-
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette();
-        let wash = |alpha: f32| gpui::Hsla {
-            a: alpha,
-            ..rgb(p.foreground).into()
-        };
+            );
         div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+            .flex_none()
             .flex()
-            .items_center()
-            .gap(px(4.))
-            .px(px(4.))
-            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                let active = i == self.active;
-                let title = tab.focused.read(cx).title();
-                let group = SharedString::from(format!("tab-{i}"));
-                div()
-                    .id(("tab", i))
-                    .group(group.clone())
-                    .flex_1()
-                    .min_w(px(64.))
-                    .max_w(px(220.))
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .pl(px(4.))
-                    .pr(px(10.))
-                    .rounded(px(7.))
-                    .when(active, |el| {
-                        el.bg(rgb(p.background))
-                            .text_color(rgb(p.foreground))
-                            .border_1()
-                            .border_color(rgb(p.line))
-                    })
-                    .when(!active, |el| el.bg(wash(0.05)).hover(|s| s.bg(wash(0.09))))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(move |ws, _, window, cx| ws.activate(i, window, cx)))
-                    .on_mouse_up(
-                        MouseButton::Middle,
-                        cx.listener(move |ws, _, window, cx| ws.close_tab(i, window, cx)),
-                    )
-                    .child(
-                        div()
-                            .id(("close-tab", i))
-                            .flex_none()
-                            .size(px(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .text_size(px(15.))
-                            .when(!active, |el| {
-                                el.invisible().group_hover(group, |s| s.visible())
-                            })
-                            .hover(|s| s.bg(rgb(p.line)).text_color(rgb(p.foreground)))
-                            .child("×")
-                            .on_click(cx.listener(move |ws, _, window, cx| {
-                                cx.stop_propagation();
-                                ws.close_tab(i, window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .justify_center()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(title),
-                    )
-            }))
+            .flex_col()
+            .bg(rgb(p.chrome))
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .font_family(UI_FONT)
+            .text_size(px(12.5))
+            .text_color(rgb(p.muted))
+            .child(row)
+            .when(tab_bar > 0., |el| {
+                el.child(div().flex_none().h(px(tab_bar)))
+            })
     }
 
     // Menu actions.
 
     fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.active_view().read(cx).cwd().to_owned();
-        self.open_tab(&cwd, None, window, cx);
+        self.open_tab(&cwd, window, cx);
     }
 
     /// A window in the same folder, a little below and right of this one.
@@ -693,10 +630,10 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         // Clicking a terminal focuses it; the window follows along.
-        let panes = self.tabs[self.active].panes.render(p, &|view| {
+        let panes = self.panes.render(p, &|view| {
             let clicked = view.clone();
             div()
                 .size_full()
@@ -793,7 +730,7 @@ impl Render for Workspace {
             }))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
-            .child(self.render_titlebar(cx))
+            .child(self.render_titlebar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -816,15 +753,26 @@ impl Render for Workspace {
     }
 }
 
-/// The place at `offset` from the window's top left corner, on the window's display.
-fn place_from(window: &Window, offset: Point<Pixels>, cx: &App) -> Option<Place> {
+/// A new window `offset` from this window's top left corner, on its display.
+fn place_from(window: &Window, offset: Point<Pixels>, cx: &App) -> Place {
     match window.window_bounds() {
-        WindowBounds::Windowed(bounds) => Some(Place {
+        WindowBounds::Windowed(bounds) => Place::At {
             display: window.display(cx).map(|display| display.id()),
-            origin: bounds.origin + offset,
-        }),
-        _ => None,
+            bounds: Bounds::new(bounds.origin + offset, WINDOW_SIZE),
+        },
+        _ => Place::Centered,
     }
+}
+
+/// Redraws every window, so title bars make room for the tab bar, or take it back,
+/// after tabs open or close.
+fn refresh_windows(cx: &mut App) {
+    // Deferred: the window this is called from is busy until its update ends.
+    cx.defer(|cx| {
+        for handle in cx.windows() {
+            let _ = handle.update(cx, |_, window, _| window.refresh());
+        }
+    });
 }
 
 fn is_dark(appearance: WindowAppearance) -> bool {
@@ -832,6 +780,14 @@ fn is_dark(appearance: WindowAppearance) -> bool {
         appearance,
         WindowAppearance::Dark | WindowAppearance::VibrantDark
     )
+}
+
+fn look_for(settings: &Settings, system_dark: bool) -> Look {
+    Look {
+        font: gpui::font(settings.font.family()),
+        font_size: px(settings.font_size),
+        palette: palette_for(settings.appearance, system_dark),
+    }
 }
 
 fn palette_for(appearance: Appearance, system_dark: bool) -> &'static Palette {

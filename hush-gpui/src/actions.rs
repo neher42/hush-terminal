@@ -131,9 +131,8 @@ pub fn menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Minimize", Minimize),
                 MenuItem::action("Zoom", Zoom),
-                MenuItem::separator(),
-                MenuItem::action("Show Previous Tab", PreviousTab),
-                MenuItem::action("Show Next Tab", NextTab),
+                // macOS adds Show Previous Tab, Show Next Tab and the rest of the
+                // tab commands here itself; ⇧⌘[ and ⇧⌘] still switch tabs.
                 MenuItem::separator(),
                 MenuItem::action("Select Previous Pane", PreviousPane),
                 MenuItem::action("Select Next Pane", NextPane),

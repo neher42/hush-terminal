@@ -11,6 +11,7 @@ mod prompt;
 mod settings;
 mod settings_panel;
 mod sidebar;
+mod tabs;
 mod terminal;
 mod tree;
 mod ui;
@@ -80,7 +81,27 @@ fn main() {
             let home = dirs::home_dir()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "/".to_owned());
-            workspace::open_window(shared, home, run, None, cx);
+            // The tab bar's new tab button opens a tab after the one it was clicked in.
+            let async_cx = cx.to_async();
+            tabs::use_native_tabs(move |clicked| {
+                // Later, outside whatever AppKit is in the middle of.
+                let cx = async_cx.clone();
+                async_cx
+                    .foreground_executor()
+                    .spawn(async move {
+                        let _ = cx.update(|cx| {
+                            for handle in cx.windows() {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    if tabs::NativeWindow::of(window).as_ref() == Some(&clicked) {
+                                        window.dispatch_action(Box::new(actions::NewTab), cx);
+                                    }
+                                });
+                            }
+                        });
+                    })
+                    .detach();
+            });
+            workspace::open_window(shared, home, run, workspace::Place::Centered, cx);
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();
