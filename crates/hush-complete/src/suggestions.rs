@@ -68,6 +68,31 @@ impl FolderCheck {
     }
 }
 
+/// Remembers which typed paths exist until [`PathCheck::clear`], e.g. after a command ran.
+#[derive(Debug, Default)]
+pub struct PathCheck {
+    known: Mutex<HashMap<String, bool>>,
+}
+
+impl PathCheck {
+    /// Whether `path`, as typed (`~` is home, relative to the current folder),
+    /// names an existing file or folder.
+    pub fn exists(&self, path: &str, place: Place<'_>) -> bool {
+        let resolved = resolve_path(path, place.cwd, place.home);
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        *known
+            .entry(resolved)
+            .or_insert_with_key(|resolved| std::path::Path::new(resolved).exists())
+    }
+
+    pub fn clear(&self) {
+        self.known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -138,5 +163,19 @@ mod tests {
         assert_eq!(folders.known("/b"), Some(false));
         folders.clear();
         assert_eq!(folders.known("/a"), None);
+    }
+
+    #[test]
+    fn checks_typed_paths_against_the_filesystem() {
+        let paths = PathCheck::default();
+        let place = Place {
+            cwd: "/",
+            home: "/",
+        };
+        assert!(paths.exists("usr", place));
+        assert!(paths.exists("~/usr/../usr", place));
+        assert!(!paths.exists("hush-surely-missing", place));
+        paths.clear();
+        assert!(paths.exists("/", place));
     }
 }

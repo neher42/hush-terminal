@@ -87,6 +87,8 @@ pub struct Settings {
     pub appearance: Appearance,
     pub sidebar_visible: bool,
     pub show_git_status: bool,
+    /// Colors the command line while you type it.
+    pub syntax_highlighting: bool,
     /// Absolute paths, in the order they show in the sidebar.
     pub pinned_folders: Vec<String>,
 }
@@ -99,6 +101,7 @@ impl Default for Settings {
             appearance: Appearance::System,
             sidebar_visible: true,
             show_git_status: true,
+            syntax_highlighting: true,
             pinned_folders: Vec::new(),
         }
     }
@@ -140,6 +143,9 @@ impl Settings {
             show_git_status: get("showGitStatus")
                 .and_then(Value::as_bool)
                 .unwrap_or(defaults.show_git_status),
+            syntax_highlighting: get("syntaxHighlighting")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.syntax_highlighting),
             pinned_folders: pinned,
         }
     }
@@ -220,7 +226,9 @@ mod tests {
         assert_eq!(s.appearance, Appearance::Dark);
         assert!(!s.sidebar_visible);
         assert!(s.show_git_status);
+        assert!(s.syntax_highlighting);
         assert_eq!(s.pinned_folders, ["/a", "/b"]);
+        assert!(!Settings::from_json(r#"{"syntaxHighlighting": false}"#).syntax_highlighting);
         assert_eq!(Settings::from_json("not json"), Settings::default());
     }
 

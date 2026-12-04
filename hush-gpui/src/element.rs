@@ -3,7 +3,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use gpui::{
     fill, point, px, relative, size, App, Bounds, Element, ElementId, Entity, Font, FontWeight,
     GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, Style,
-    TextRun, Window,
+    TextRun, UnderlineStyle, Window,
 };
 
 use crate::terminal::GridSize;
@@ -175,11 +175,21 @@ impl Element for TerminalElement {
             };
             let color = palette.resolve(fg);
             let is_bold = cell.flags.contains(Flags::BOLD);
+            let underline = cell
+                .flags
+                .intersects(Flags::ALL_UNDERLINES)
+                .then(|| UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(color),
+                    wavy: cell.flags.contains(Flags::UNDERCURL),
+                });
             let (text, runs) = &mut rows_text[row as usize];
             text.push(ch);
             match runs.last_mut() {
                 Some(run)
-                    if run.color == color && (run.font.weight == FontWeight::BOLD) == is_bold =>
+                    if run.color == color
+                        && (run.font.weight == FontWeight::BOLD) == is_bold
+                        && run.underline == underline =>
                 {
                     run.len += ch.len_utf8();
                 }
@@ -188,7 +198,7 @@ impl Element for TerminalElement {
                     font: if is_bold { bold.clone() } else { font.clone() },
                     color,
                     background_color: None,
-                    underline: None,
+                    underline,
                     strikethrough: None,
                 }),
             }

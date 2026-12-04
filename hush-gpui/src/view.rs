@@ -15,7 +15,7 @@ use gpui::{
     ScrollWheelEvent, SharedString, Task, Window,
 };
 use hush_complete::paths::{base_name, shell_path};
-use hush_complete::{CommandCatalog, FolderCheck, HistoryStore, Place};
+use hush_complete::{CommandCatalog, FolderCheck, HistoryStore, PathCheck, Place};
 use hush_core::claude::{self, Delivery};
 use hush_core::events::ShellEvent;
 use hush_core::executables::list_executables;
@@ -56,6 +56,7 @@ pub struct Look {
     pub font: Font,
     pub font_size: Pixels,
     pub palette: &'static Palette,
+    pub syntax_highlighting: bool,
 }
 
 pub struct TerminalView {
@@ -66,6 +67,8 @@ pub struct TerminalView {
     history: Rc<RefCell<HistoryStore>>,
     catalog: CommandCatalog,
     folders: FolderCheck,
+    paths: PathCheck,
+    syntax_highlighting: bool,
     cwd: String,
     home: String,
     /// What runs right now, and the title it set.
@@ -140,6 +143,8 @@ impl TerminalView {
             history,
             catalog: CommandCatalog::default(),
             folders: FolderCheck::default(),
+            paths: PathCheck::default(),
+            syntax_highlighting: look.syntax_highlighting,
             cwd: cwd.to_owned(),
             home,
             running: None,
@@ -191,6 +196,10 @@ impl TerminalView {
         self.font = look.font;
         self.font_size = look.font_size;
         self.palette = look.palette;
+        if self.syntax_highlighting != look.syntax_highlighting {
+            self.syntax_highlighting = look.syntax_highlighting;
+            self.with_prompt(|prompt, env| prompt.render(env));
+        }
         cx.notify();
     }
 
@@ -226,6 +235,8 @@ impl TerminalView {
             history: &history,
             catalog: &self.catalog,
             folders: &self.folders,
+            paths: &self.paths,
+            syntax_highlighting: self.syntax_highlighting,
             place: Place {
                 cwd: &self.cwd,
                 home: &self.home,
@@ -274,6 +285,7 @@ impl TerminalView {
             ShellEvent::CommandEnd { exit_code } => {
                 self.blocks.finished(block, exit_code);
                 self.folders.clear();
+                self.paths.clear();
                 self.running = None;
                 self.program_title = None;
                 cx.emit(TerminalEvent::CommandFinished);
@@ -303,9 +315,12 @@ impl TerminalView {
                     })
                     .detach();
                 }
-                "names" => self
+                "aliases" => self
                     .catalog
-                    .set_shell_names(value.split_whitespace().map(str::to_owned).collect()),
+                    .set_aliases(value.split_whitespace().map(str::to_owned).collect()),
+                "functions" => self
+                    .catalog
+                    .set_functions(value.split_whitespace().map(str::to_owned).collect()),
                 _ => {}
             },
             ShellEvent::PromptStart => {}

@@ -9,7 +9,7 @@ pub mod layout;
 pub mod line_editor;
 pub mod render;
 
-pub use highlight::{highlight, unquote, zsh_highlights, Span, Style};
+pub use highlight::{highlight, unquote, zsh_highlights, CommandKind, Lookup, Span, Style};
 pub use incomplete::is_incomplete;
 pub use keymap::{resolve_key, EditorCommand, Key, MenuAction};
 pub use layout::{display_width, layout_text, Cell, Layout};

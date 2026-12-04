@@ -7,12 +7,13 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use hush_complete::{
     common_prefix, complete, completion_context, fits_here, CommandCatalog, CompletionItem,
-    CompletionKind, FolderCheck, HistoryBrowser, HistoryStore, Place, SystemSources,
+    CompletionKind, FolderCheck, HistoryBrowser, HistoryStore, PathCheck, Place, SystemSources,
 };
 use hush_core::pty::CommandAction;
 use hush_editor::{
     highlight, is_incomplete, move_to_command_start, render_command_line, zsh_highlights, Cell,
-    Direction, EditorCommand, Layout, LineEditor, MenuAction, RenderInput, Unit,
+    CommandKind, Direction, EditorCommand, Layout, LineEditor, Lookup, MenuAction, RenderInput,
+    Span, Unit,
 };
 
 use crate::blocks::Tag;
@@ -29,7 +30,37 @@ pub struct Env<'a> {
     pub history: &'a HistoryStore,
     pub catalog: &'a CommandCatalog,
     pub folders: &'a FolderCheck,
+    pub paths: &'a PathCheck,
+    pub syntax_highlighting: bool,
     pub place: Place<'a>,
+}
+
+impl Env<'_> {
+    /// The command's colors, or none when syntax highlighting is off.
+    fn highlight(&self, text: &str, cursor: Option<usize>) -> Vec<Span> {
+        if self.syntax_highlighting {
+            highlight(text, self, cursor)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl Lookup for Env<'_> {
+    fn command(&self, name: &str) -> Option<CommandKind> {
+        use hush_complete::CommandKind as Kind;
+        Some(match self.catalog.kind(name)? {
+            Kind::Alias => CommandKind::Alias,
+            Kind::Function => CommandKind::Function,
+            Kind::Builtin => CommandKind::Builtin,
+            Kind::Program => CommandKind::Program,
+            Kind::Missing => CommandKind::Missing,
+        })
+    }
+
+    fn path_exists(&self, path: &str) -> bool {
+        self.paths.exists(path, self.place)
+    }
 }
 
 #[derive(Default)]
@@ -361,11 +392,7 @@ impl PromptEditor {
             self.layout = Some(hush_editor::layout_text("", self.start_col, cols));
             return;
         }
-        let spans = highlight(
-            e.text(),
-            |name| env.catalog.is_known(name),
-            Some(e.cursor()),
-        );
+        let spans = env.highlight(e.text(), Some(e.cursor()));
         let out = render_command_line(&RenderInput {
             text: e.text(),
             cursor: e.cursor(),
@@ -436,7 +463,7 @@ impl PromptEditor {
         self.release_selection(env);
         self.close_menu();
         let run = matches!(action, CommandAction::Run);
-        let spans = highlight(command, |name| env.catalog.is_known(name), None);
+        let spans = env.highlight(command, None);
         if self.drawn || !command.is_empty() {
             let out = render_command_line(&RenderInput {
                 text: command,

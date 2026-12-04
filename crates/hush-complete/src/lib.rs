@@ -14,9 +14,9 @@ mod suggestions;
 #[cfg(test)]
 mod fake;
 
-pub use catalog::CommandCatalog;
+pub use catalog::{CommandCatalog, CommandKind};
 pub use complete::{common_prefix, complete, CompletionItem, CompletionKind};
 pub use context::{completion_context, CompletionContext};
 pub use history::{HistoryBrowser, HistoryStore, SEARCH_LIMIT};
 pub use sources::{CompletionSources, DirEntry, Place, SystemSources};
-pub use suggestions::{cd_target, fits_here, FolderCheck};
+pub use suggestions::{cd_target, fits_here, FolderCheck, PathCheck};

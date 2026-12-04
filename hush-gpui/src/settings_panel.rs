@@ -87,6 +87,19 @@ pub fn render(state: PanelState, cx: &mut Context<Workspace>) -> AnyElement {
             ],
         ))
         .child(section(
+            "Command Line",
+            false,
+            p,
+            vec![row(
+                "Syntax highlighting",
+                None,
+                p,
+                switch("highlighting", s.syntax_highlighting, p, cx, |s| {
+                    s.syntax_highlighting = !s.syntax_highlighting
+                }),
+            )],
+        ))
+        .child(section(
             "Sidebar",
             false,
             p,

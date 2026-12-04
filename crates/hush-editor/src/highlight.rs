@@ -3,7 +3,11 @@ use std::mem;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
     Plain,
+    /// A program on `PATH`, or a command that can't be checked.
     Command,
+    Alias,
+    Function,
+    Builtin,
     UnknownCommand,
     /// Reserved words such as `if`, `for`, `do` and `{`.
     Keyword,
@@ -12,22 +16,29 @@ pub enum Style {
     Variable,
     Operator,
     Comment,
+    /// An unclosed quote or bracket, or a closing one without an opening.
+    Error,
 }
 
 impl Style {
     /// ANSI palette index (8 = bright black), so colors follow the theme and
-    /// zsh can match them.
+    /// zsh can match them. Blue runs a program, cyan is the shell itself.
     pub fn color(self) -> Option<u8> {
         match self {
             Style::Plain => None,
-            Style::Command => Some(4),
-            Style::UnknownCommand => Some(1),
-            Style::Keyword => Some(6),
+            Style::Command | Style::Alias => Some(4),
+            Style::Builtin | Style::Keyword | Style::Function => Some(6),
+            Style::UnknownCommand | Style::Error => Some(1),
             Style::Flag => Some(5),
             Style::String => Some(2),
             Style::Variable => Some(3),
             Style::Operator | Style::Comment => Some(8),
         }
+    }
+
+    /// Bold marks what you defined yourself, and errors.
+    pub fn bold(self) -> bool {
+        matches!(self, Style::Alias | Style::Function | Style::Error)
     }
 }
 
@@ -37,6 +48,38 @@ pub struct Span {
     pub start: usize,
     pub end: usize,
     pub style: Style,
+    /// Part of the name of an existing file or folder.
+    pub underline: bool,
+}
+
+impl Span {
+    pub fn new(start: usize, end: usize, style: Style) -> Self {
+        Span {
+            start,
+            end,
+            style,
+            underline: false,
+        }
+    }
+}
+
+/// What a command name runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind {
+    Alias,
+    Function,
+    Builtin,
+    /// An executable on `PATH`.
+    Program,
+    Missing,
+}
+
+/// What the highlighter needs to know about the system.
+pub trait Lookup {
+    /// What `name` runs as a command; `None` while that isn't known yet.
+    fn command(&self, name: &str) -> Option<CommandKind>;
+    /// Whether `path` (quotes removed, `~` not expanded) is an existing file or folder.
+    fn path_exists(&self, path: &str) -> bool;
 }
 
 /// Commands that run the command after them, e.g. `sudo git push`, with their
@@ -79,17 +122,13 @@ const REDIRECTIONS: &[&str] = &[
     ">",
 ];
 
-/// Splits a command into styled spans. `is_known` returns `None` while the
-/// available commands are unknown, which counts as known. A command that ends
-/// at `cursor` is never marked unknown because it is still being typed.
-pub fn highlight(
-    text: &str,
-    is_known: impl Fn(&str) -> Option<bool>,
-    cursor: Option<usize>,
-) -> Vec<Span> {
+/// Splits a command into styled spans. A command that ends at `cursor` is
+/// never marked unknown because it is still being typed, and a quote or
+/// bracket that is still open is only marked when the cursor is before it.
+pub fn highlight(text: &str, lookup: &dyn Lookup, cursor: Option<usize>) -> Vec<Span> {
     let mut highlighter = Highlighter {
         text,
-        is_known,
+        lookup,
         cursor,
         spans: Vec::new(),
         heredocs: Vec::new(),
@@ -133,6 +172,14 @@ enum InFor {
     Case,
 }
 
+/// An open `if`, `case`, loop, `{` or `[[`, waiting for its closing word.
+#[derive(Debug, Clone, Copy)]
+struct Block {
+    start: usize,
+    len: usize,
+    closer: &'static str,
+}
+
 /// Where the scanner is within one command list.
 #[derive(Debug, Default)]
 struct State {
@@ -148,11 +195,7 @@ struct State {
     want_in: Option<InFor>,
     /// Between `case ... in` and `esac`, before a pattern's `)`.
     case_patterns: bool,
-    case_depth: usize,
-    /// Inside `[[ ... ]]`.
-    test_depth: usize,
-    /// Inside `{ ... }`.
-    brace_depth: usize,
+    blocks: Vec<Block>,
     /// Arguments of `export` and the like can be assignments.
     declaration: bool,
 }
@@ -174,11 +217,15 @@ impl State {
         self.want_in = None;
         self.declaration = false;
     }
+
+    fn inside(&self, closer: &str) -> bool {
+        self.blocks.last().is_some_and(|b| b.closer == closer)
+    }
 }
 
-struct Highlighter<'a, F> {
+struct Highlighter<'a> {
     text: &'a str,
-    is_known: F,
+    lookup: &'a dyn Lookup,
     cursor: Option<usize>,
     spans: Vec<Span>,
     /// Here-document delimiters whose bodies start on the next line, and
@@ -186,10 +233,16 @@ struct Highlighter<'a, F> {
     heredocs: Vec<(String, bool)>,
 }
 
-impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
+impl Highlighter<'_> {
     /// Highlights commands from `start` until `close`; returns where it stopped.
     fn list(&mut self, start: usize, close: Close, expect: Expect) -> usize {
         let text = self.text;
+        // The `$(`, `(` or backtick that opened this list.
+        let opener = self
+            .spans
+            .last()
+            .filter(|_| close != Close::End)
+            .map(|s| (s.start, s.end - s.start));
         let mut state = State::new(expect);
         let mut i = start;
         while let Some(ch) = text[i..].chars().next() {
@@ -209,19 +262,23 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
                     i = end;
                 }
                 ')' => {
-                    self.push(i, i + 1, Style::Operator);
                     i += 1;
                     if state.case_patterns {
+                        self.push(i - 1, i, Style::Operator);
                         state.case_patterns = false;
                         state.next_command();
                     } else if close == Close::Paren {
+                        self.push(i - 1, i, Style::Operator);
+                        self.unclosed_blocks(&state);
                         return i;
                     } else {
+                        self.push(i - 1, i, Style::Error);
                         state.expect = Expect::Argument;
                     }
                 }
                 '`' if close == Close::Backtick => {
                     self.push(i, i + 1, Style::Operator);
+                    self.unclosed_blocks(&state);
                     return i + 1;
                 }
                 '(' => i = self.open_paren(&mut state, i),
@@ -234,7 +291,7 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
                         1
                     };
                     self.push(i, i + len, Style::Operator);
-                    if state.case_depth > 0
+                    if state.inside("esac")
                         && [";;", ";&", ";|"].iter().any(|op| rest.starts_with(op))
                     {
                         state.case_patterns = true;
@@ -255,6 +312,10 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
                     };
                 }
             }
+        }
+        self.unclosed_blocks(&state);
+        if let Some((start, len)) = opener {
+            self.unclosed(start, len);
         }
         i
     }
@@ -342,14 +403,23 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
                     && !text[..i].ends_with(['$', '<', '>', '='])
                     && !text[i + 1..].starts_with(')') =>
                 {
-                    i = matching(text, i, '(', ')');
+                    i = match matching(text, i, '(', ')') {
+                        Some(end) => end,
+                        None => {
+                            self.unclosed(i, 1);
+                            text.len()
+                        }
+                    };
                 }
                 '|' | '&' | ';' | '<' | '>' | '(' | ')' => break,
                 '\\' => i += 1 + text[i + 1..].chars().next().map_or(0, char::len_utf8),
                 '\'' => {
-                    let end = text[i + 1..].find('\'').map_or(text.len(), |n| i + n + 2);
-                    self.push(i, end, Style::String);
-                    i = end;
+                    let end = text[i + 1..].find('\'').map(|n| i + n + 2);
+                    self.push(i, end.unwrap_or(text.len()), Style::String);
+                    if end.is_none() {
+                        self.unclosed(i, 1);
+                    }
+                    i = end.unwrap_or(text.len());
                 }
                 '"' => i = self.double_quoted(i, i, close),
                 '$' => i = self.dollar(i, close),
@@ -363,17 +433,19 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
     fn classify(&mut self, state: &mut State, start: usize, end: usize, mark: usize) -> usize {
         let word = &self.text[start..end];
         if let Some(redirect) = state.redirect.take() {
-            if let Redirect::HereDoc { strip_tabs } = redirect {
-                self.restyle(mark, start, end, Style::String);
-                self.heredocs.push((unquote(word), strip_tabs));
+            match redirect {
+                Redirect::HereDoc { strip_tabs } => {
+                    self.restyle(mark, start, end, Style::String);
+                    self.heredocs.push((unquote(word), strip_tabs));
+                }
+                Redirect::File => self.mark_path(mark, start, end),
             }
             return end;
         }
         if state.case_patterns {
             if word == "esac" {
-                self.restyle(mark, start, end, Style::Keyword);
+                self.close_block(state, mark, start, end);
                 state.case_patterns = false;
-                state.case_depth = state.case_depth.saturating_sub(1);
                 state.expect = Expect::Argument;
             }
             return end;
@@ -383,7 +455,6 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
                 self.restyle(mark, start, end, Style::Keyword);
                 if kind == InFor::Case {
                     state.case_patterns = true;
-                    state.case_depth += 1;
                 }
                 return end;
             }
@@ -404,7 +475,7 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
                 state.expect = Expect::Argument;
             }
             Expect::FunctionName => {
-                self.restyle(mark, start, end, Style::Command);
+                self.restyle(mark, start, end, Style::Function);
                 state.expect = Expect::Command;
             }
         }
@@ -430,16 +501,12 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
             }
             return end;
         }
-        let expands = self.spans[mark..]
-            .iter()
-            .any(|s| matches!(s.style, Style::Variable | Style::Operator));
-        if expands {
+        if self.expands(mark) {
             // `$EDITOR file`: the command is only known when it runs.
             state.expect = Expect::Argument;
             return end;
         }
-        if self.keyword(state, word) {
-            self.restyle(mark, start, end, Style::Keyword);
+        if self.keyword(state, word, mark, start, end) {
             return end;
         }
         if word.len() > 1 && word.starts_with('!') {
@@ -450,15 +517,27 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
         }
 
         let name = unquote(word);
-        let known = (self.is_known)(&name).unwrap_or(true);
         let still_typing = self.cursor == Some(end);
         let defines_function = text[end..]
             .trim_start_matches([' ', '\t'])
             .starts_with("()");
-        let style = if known || still_typing || defines_function || name.contains('/') {
-            Style::Command
+        let style = if defines_function {
+            Style::Function
+        } else if name.contains('/') {
+            if still_typing || self.lookup.path_exists(&name) {
+                Style::Command
+            } else {
+                Style::UnknownCommand
+            }
         } else {
-            Style::UnknownCommand
+            match self.lookup.command(&name) {
+                None | Some(CommandKind::Program) => Style::Command,
+                Some(CommandKind::Alias) => Style::Alias,
+                Some(CommandKind::Function) => Style::Function,
+                Some(CommandKind::Builtin) => Style::Builtin,
+                Some(CommandKind::Missing) if still_typing => Style::Command,
+                Some(CommandKind::Missing) => Style::UnknownCommand,
+            }
         };
         self.restyle(mark, start, end, style);
         match PREFIX_COMMANDS.iter().find(|(prefix, _)| *prefix == name) {
@@ -472,44 +551,77 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
         end
     }
 
-    /// Updates the state for a reserved word in command position; false if
-    /// `word` isn't one.
-    fn keyword(&mut self, state: &mut State, word: &str) -> bool {
+    /// Styles a reserved word in command position and updates the state;
+    /// false if `word` isn't one.
+    fn keyword(
+        &mut self,
+        state: &mut State,
+        word: &str,
+        mark: usize,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        let opens = |closer| Block {
+            start,
+            len: word.len(),
+            closer,
+        };
         match word {
-            "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "time"
-            | "coproc" => state.next_command(),
-            "{" => {
-                state.brace_depth += 1;
+            "then" | "else" | "elif" | "do" | "!" | "time" | "coproc" => state.next_command(),
+            "if" => {
+                state.blocks.push(opens("fi"));
                 state.next_command();
             }
-            "}" => {
-                state.brace_depth = state.brace_depth.saturating_sub(1);
-                state.expect = Expect::Argument;
+            "while" | "until" => {
+                state.blocks.push(opens("done"));
+                state.next_command();
             }
-            "fi" | "done" => state.expect = Expect::Argument,
-            "esac" => {
-                state.case_depth = state.case_depth.saturating_sub(1);
-                state.expect = Expect::Argument;
+            "{" => {
+                state.blocks.push(opens("}"));
+                state.next_command();
+            }
+            "for" | "select" => {
+                state.blocks.push(opens("done"));
+                state.expect = Expect::LoopVar;
+            }
+            "foreach" => state.expect = Expect::LoopVar,
+            "case" => {
+                state.blocks.push(opens("esac"));
+                state.expect = Expect::CaseWord;
             }
             "[[" => {
-                state.test_depth += 1;
+                state.blocks.push(opens("]]"));
                 state.expect = Expect::Argument;
             }
-            "for" | "select" | "foreach" => state.expect = Expect::LoopVar,
-            "case" => state.expect = Expect::CaseWord,
             "function" => state.expect = Expect::FunctionName,
+            "fi" | "done" | "esac" | "}" => {
+                self.close_block(state, mark, start, end);
+                state.expect = Expect::Argument;
+                return true;
+            }
             _ => return false,
         }
+        self.restyle(mark, start, end, Style::Keyword);
         true
+    }
+
+    /// A closing word: a keyword when it closes the innermost block, else an error.
+    fn close_block(&mut self, state: &mut State, mark: usize, start: usize, end: usize) {
+        let word = &self.text[start..end];
+        let style = if state.inside(word) {
+            state.blocks.pop();
+            Style::Keyword
+        } else {
+            Style::Error
+        };
+        self.restyle(mark, start, end, style);
     }
 
     fn argument(&mut self, state: &mut State, start: usize, end: usize, mark: usize) {
         let word = &self.text[start..end];
-        if state.test_depth > 0 && word == "]]" {
-            state.test_depth -= 1;
-            self.restyle(mark, start, end, Style::Keyword);
-        } else if state.brace_depth > 0 && word == "}" {
-            state.brace_depth -= 1;
+        if (word == "]]" || word == "}") && state.inside(word) {
+            // zsh also ends a brace group at a `}` argument: `{ echo hi }`.
+            state.blocks.pop();
             self.restyle(mark, start, end, Style::Keyword);
         } else if word.starts_with('-') {
             match word.find('=') {
@@ -519,11 +631,40 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
                 }
                 _ => self.restyle(mark, start, end, Style::Flag),
             }
-        } else if state.declaration {
-            if let Some(len) = assignment_len(word) {
-                self.prefix_span(mark, start, start + len, Style::Variable);
-            }
+        } else if let Some(len) = assignment_len(word).filter(|_| state.declaration) {
+            self.prefix_span(mark, start, start + len, Style::Variable);
+        } else {
+            self.mark_path(mark, start, end);
         }
+    }
+
+    /// Underlines the word if it names an existing file or folder.
+    fn mark_path(&mut self, mark: usize, start: usize, end: usize) {
+        if self.expands(mark) {
+            return;
+        }
+        let path = unquote(&self.text[start..end]);
+        if path.is_empty() || !self.lookup.path_exists(&path) {
+            return;
+        }
+        let inner: Vec<Span> = self.spans.drain(mark..).collect();
+        let mut pos = start;
+        for span in inner {
+            self.push(pos, span.start, Style::Plain);
+            self.spans.push(span);
+            pos = span.end;
+        }
+        self.push(pos, end, Style::Plain);
+        for span in &mut self.spans[mark..] {
+            span.underline = true;
+        }
+    }
+
+    /// Whether the spans from `mark` include a variable or substitution.
+    fn expands(&self, mark: usize) -> bool {
+        self.spans[mark..]
+            .iter()
+            .any(|s| matches!(s.style, Style::Variable | Style::Operator))
     }
 
     /// `$NAME`, `${...}`, `$(...)`, `$((...))` or `$'...'` at `i`.
@@ -539,13 +680,19 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
         }
         if rest.starts_with('{') {
             let end = matching(text, i + 1, '{', '}');
-            self.push(i, end, Style::Variable);
-            return end;
+            self.push(i, end.unwrap_or(text.len()), Style::Variable);
+            if end.is_none() {
+                self.unclosed(i, 2);
+            }
+            return end.unwrap_or(text.len());
         }
         if rest.starts_with('\'') {
             let end = ansi_c_string_end(text, i + 2);
-            self.push(i, end, Style::String);
-            return end;
+            self.push(i, end.unwrap_or(text.len()), Style::String);
+            if end.is_none() {
+                self.unclosed(i, 2);
+            }
+            return end.unwrap_or(text.len());
         }
         if rest.starts_with('"') {
             return self.double_quoted(i, i + 1, close);
@@ -586,6 +733,7 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
             }
         }
         self.push(segment, text.len(), Style::String);
+        self.unclosed(start, quote + 1 - start);
         text.len()
     }
 
@@ -629,6 +777,7 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
                 _ => j += ch.len_utf8(),
             }
         }
+        self.unclosed(i, open_len);
         j
     }
 
@@ -659,9 +808,50 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
         i
     }
 
+    /// Marks the openings of `{` and `[[` blocks that never closed.
+    fn unclosed_blocks(&mut self, state: &State) {
+        for block in &state.blocks {
+            if matches!(block.closer, "}" | "]]") {
+                self.unclosed(block.start, block.len);
+            }
+        }
+    }
+
+    /// Marks an opening quote or bracket that never closed, unless the cursor
+    /// is after it: then it is still being typed.
+    fn unclosed(&mut self, start: usize, len: usize) {
+        if self.cursor.is_none_or(|cursor| cursor <= start) {
+            self.set_style(start, start + len, Style::Error);
+        }
+    }
+
+    /// Restyles `start..end`, which lies within one span or between spans.
+    fn set_style(&mut self, start: usize, end: usize, style: Style) {
+        let at = self.spans.partition_point(|s| s.end <= start);
+        match self.spans.get(at).copied() {
+            Some(span) if span.start <= start => {
+                let mut parts = Vec::with_capacity(3);
+                if span.start < start {
+                    parts.push(Span { end: start, ..span });
+                }
+                parts.push(Span {
+                    start,
+                    end: end.min(span.end),
+                    style,
+                    ..span
+                });
+                if end < span.end {
+                    parts.push(Span { start: end, ..span });
+                }
+                self.spans.splice(at..=at, parts);
+            }
+            _ => self.spans.insert(at, Span::new(start, end, style)),
+        }
+    }
+
     fn push(&mut self, start: usize, end: usize, style: Style) {
         if end > start {
-            self.spans.push(Span { start, end, style });
+            self.spans.push(Span::new(start, end, style));
         }
     }
 
@@ -683,8 +873,8 @@ impl<F: Fn(&str) -> Option<bool>> Highlighter<'_, F> {
     }
 }
 
-/// The end of the bracketed group opening at `open_at`, or of the text.
-fn matching(text: &str, open_at: usize, open: char, close: char) -> usize {
+/// The end of the bracketed group opening at `open_at`; `None` if it never closes.
+fn matching(text: &str, open_at: usize, open: char, close: char) -> Option<usize> {
     let mut depth = 0usize;
     for (n, c) in text[open_at..].char_indices() {
         if c == open {
@@ -692,23 +882,23 @@ fn matching(text: &str, open_at: usize, open: char, close: char) -> usize {
         } else if c == close {
             depth -= 1;
             if depth == 0 {
-                return open_at + n + 1;
+                return Some(open_at + n + 1);
             }
         }
     }
-    text.len()
+    None
 }
 
-/// The end of a `$'...'` string whose contents start at `i`.
-fn ansi_c_string_end(text: &str, mut i: usize) -> usize {
+/// The end of a `$'...'` string whose contents start at `i`; `None` if it never closes.
+fn ansi_c_string_end(text: &str, mut i: usize) -> Option<usize> {
     while let Some(ch) = text[i..].chars().next() {
         match ch {
-            '\'' => return i + 1,
+            '\'' => return Some(i + 1),
             '\\' => i += 1 + text[i + 1..].chars().next().map_or(0, char::len_utf8),
             _ => i += ch.len_utf8(),
         }
     }
-    text.len()
+    None
 }
 
 fn identifier_end(text: &str, start: usize) -> usize {
@@ -774,18 +964,31 @@ pub fn unquote(word: &str) -> String {
     }
 }
 
-/// zsh `region_highlight` entries for the colored spans, one per line. zsh
+/// zsh `region_highlight` entries for the styled spans, one per line. zsh
 /// counts characters, so the byte offsets are converted to char offsets.
 pub fn zsh_highlights(text: &str, spans: &[Span]) -> String {
     let chars = |offset: usize| text.char_indices().take_while(|&(i, _)| i < offset).count();
     spans
         .iter()
         .filter_map(|span| {
-            let color = span.style.color()?;
+            let mut attributes: Vec<String> = Vec::new();
+            if let Some(color) = span.style.color() {
+                attributes.push(format!("fg={color}"));
+            }
+            if span.style.bold() {
+                attributes.push("bold".into());
+            }
+            if span.underline {
+                attributes.push("underline".into());
+            }
+            if attributes.is_empty() {
+                return None;
+            }
             Some(format!(
-                "{} {} fg={color}",
+                "{} {} {}",
                 chars(span.start),
-                chars(span.end)
+                chars(span.end),
+                attributes.join(",")
             ))
         })
         .collect::<Vec<_>>()
@@ -797,18 +1000,44 @@ mod tests {
     use super::*;
     use Style::*;
 
-    fn lookup(name: &str) -> Option<bool> {
-        Some(
-            [
-                "git", "ls", "grep", "sudo", "echo", "npm", "cat", "make", "export", "date", "wc",
-                "env",
-            ]
-            .contains(&name),
-        )
+    struct Fake;
+
+    impl Lookup for Fake {
+        fn command(&self, name: &str) -> Option<CommandKind> {
+            Some(match name {
+                "git" | "ls" | "grep" | "sudo" | "npm" | "cat" | "make" | "date" | "wc" | "env"
+                | "gzip" => CommandKind::Program,
+                "echo" | "export" | "cd" | "printf" => CommandKind::Builtin,
+                "ll" => CommandKind::Alias,
+                "mkcd" => CommandKind::Function,
+                _ => CommandKind::Missing,
+            })
+        }
+
+        fn path_exists(&self, path: &str) -> bool {
+            ["src", "src/main.rs", "My Docs", "./run.sh", "~/notes"].contains(&path)
+        }
     }
 
-    fn styles(text: &str, cursor: Option<usize>) -> Vec<(&str, Style)> {
-        let spans = highlight(text, lookup, cursor);
+    /// Commands are known, but nothing else is.
+    struct Unknown;
+
+    impl Lookup for Unknown {
+        fn command(&self, _: &str) -> Option<CommandKind> {
+            None
+        }
+
+        fn path_exists(&self, _: &str) -> bool {
+            false
+        }
+    }
+
+    fn spans(text: &str, cursor: Option<usize>) -> Vec<Span> {
+        let spans = highlight(text, &Fake, cursor);
+        for span in &spans {
+            assert!(span.start < span.end && span.end <= text.len(), "{text:?}");
+            assert!(text.is_char_boundary(span.start) && text.is_char_boundary(span.end));
+        }
         for pair in spans.windows(2) {
             assert!(
                 pair[0].end <= pair[1].start,
@@ -816,8 +1045,20 @@ mod tests {
             );
         }
         spans
+    }
+
+    fn styles(text: &str, cursor: Option<usize>) -> Vec<(&str, Style)> {
+        spans(text, cursor)
             .into_iter()
             .map(|s| (&text[s.start..s.end], s.style))
+            .collect()
+    }
+
+    fn underlined(text: &str) -> Vec<&str> {
+        spans(text, None)
+            .into_iter()
+            .filter(|s| s.underline)
+            .map(|s| &text[s.start..s.end])
             .collect()
     }
 
@@ -832,6 +1073,60 @@ mod tests {
                 ("$HOME", Variable),
             ]
         );
+    }
+
+    #[test]
+    fn tells_programs_builtins_aliases_and_functions_apart() {
+        assert_eq!(
+            styles("ll; mkcd x; cd /; git; nope; greet() { ls }", None),
+            [
+                ("ll", Alias),
+                (";", Operator),
+                ("mkcd", Function),
+                (";", Operator),
+                ("cd", Builtin),
+                (";", Operator),
+                ("git", Command),
+                (";", Operator),
+                ("nope", UnknownCommand),
+                (";", Operator),
+                ("greet", Function),
+                ("()", Operator),
+                ("{", Keyword),
+                ("ls", Command),
+                ("}", Keyword),
+            ]
+        );
+        assert!(Alias.bold() && Function.bold() && !Builtin.bold() && !Command.bold());
+    }
+
+    #[test]
+    fn checks_that_command_paths_exist() {
+        assert_eq!(
+            styles("./run.sh && ./nope.sh", None),
+            [
+                ("./run.sh", Command),
+                ("&&", Operator),
+                ("./nope.sh", UnknownCommand),
+            ]
+        );
+        assert_eq!(styles("./no", Some(4)), [("./no", Command)]);
+    }
+
+    #[test]
+    fn underlines_existing_files_and_folders() {
+        assert_eq!(
+            underlined("cat src/main.rs \"My Docs\" ~/notes missing $HOME -x > src"),
+            ["src/main.rs", "\"My Docs\"", "~/notes", "src"]
+        );
+        // The quoted path keeps its string color.
+        assert_eq!(
+            styles("cd \"My Docs\"", None),
+            [("cd", Builtin), ("\"My Docs\"", String)]
+        );
+        assert_eq!(underlined("cd My\\ Docs"), ["My\\ Docs"]);
+        assert!(underlined("echo src").contains(&"src"));
+        assert!(underlined("ls --dir=src").is_empty());
     }
 
     #[test]
@@ -880,7 +1175,7 @@ mod tests {
 
     #[test]
     fn treats_unknown_availability_as_known() {
-        let spans = highlight("anything", |_| None, None);
+        let spans = highlight("anything", &Unknown, None);
         assert_eq!(spans.iter().map(|s| s.style).collect::<Vec<_>>(), [Command]);
     }
 
@@ -893,7 +1188,7 @@ mod tests {
                 ("\"a b\"", String),
                 ("./run.sh", Command),
                 ("# go", Comment),
-                ("echo", Command),
+                ("echo", Builtin),
                 (";", Operator),
                 ("# done", Comment),
             ]
@@ -909,7 +1204,7 @@ mod tests {
                 ("git", Command),
                 (";", Operator),
                 ("then", Keyword),
-                ("echo", Command),
+                ("echo", Builtin),
                 (";", Operator),
                 ("else", Keyword),
                 ("ls", Command),
@@ -964,7 +1259,7 @@ mod tests {
         assert_eq!(
             styles("echo $(( $a * 2 ))", None),
             [
-                ("echo", Command),
+                ("echo", Builtin),
                 ("$((", Operator),
                 ("$a", Variable),
                 ("))", Operator),
@@ -990,6 +1285,67 @@ mod tests {
                 ("esac", Keyword),
             ]
         );
+    }
+
+    #[test]
+    fn marks_unclosed_quotes_and_brackets_unless_the_cursor_is_in_them() {
+        let text = "echo \"abc";
+        assert_eq!(
+            styles(text, None),
+            [("echo", Builtin), ("\"", Error), ("abc", String)]
+        );
+        assert_eq!(
+            styles(text, Some(0)),
+            [("echo", Builtin), ("\"", Error), ("abc", String)]
+        );
+        assert_eq!(
+            styles(text, Some(text.len())),
+            [("echo", Builtin), ("\"abc", String)]
+        );
+        assert_eq!(
+            styles("echo $(ls", None),
+            [("echo", Builtin), ("$(", Error), ("ls", Command)]
+        );
+        assert_eq!(
+            styles("echo ${x 'y", None),
+            [("echo", Builtin), ("${", Error), ("x 'y", Variable)]
+        );
+        assert_eq!(
+            styles("{ ls; [[ -f x", None),
+            [
+                ("{", Error),
+                ("ls", Command),
+                (";", Operator),
+                ("[[", Error),
+                ("-f", Flag),
+            ]
+        );
+        assert_eq!(
+            styles("function greet {", Some(16)),
+            [("function", Keyword), ("greet", Function), ("{", Keyword)]
+        );
+    }
+
+    #[test]
+    fn marks_closing_words_without_an_opening() {
+        assert_eq!(
+            styles("ls ) ; fi; if x; then ls; done", None),
+            [
+                ("ls", Command),
+                (")", Error),
+                (";", Operator),
+                ("fi", Error),
+                (";", Operator),
+                ("if", Keyword),
+                ("x", UnknownCommand),
+                (";", Operator),
+                ("then", Keyword),
+                ("ls", Command),
+                (";", Operator),
+                ("done", Error),
+            ]
+        );
+        assert_eq!(styles("}", None), [("}", Error)]);
     }
 
     #[test]
@@ -1027,7 +1383,7 @@ mod tests {
         assert_eq!(
             styles("echo \"today: $(date +%F) $USER\" `nope`", None),
             [
-                ("echo", Command),
+                ("echo", Builtin),
                 ("\"today: ", String),
                 ("$(", Operator),
                 ("date", Command),
@@ -1043,9 +1399,9 @@ mod tests {
         assert_eq!(
             styles("echo $(echo \")\" | wc -l) x", None),
             [
-                ("echo", Command),
+                ("echo", Builtin),
                 ("$(", Operator),
-                ("echo", Command),
+                ("echo", Builtin),
                 ("\")\"", String),
                 ("|", Operator),
                 ("wc", Command),
@@ -1065,7 +1421,7 @@ mod tests {
         assert_eq!(
             styles("echo '$HOME' $'a\\'b' \"\\$x\"", None),
             [
-                ("echo", Command),
+                ("echo", Builtin),
                 ("'$HOME'", String),
                 ("$'a\\'b'", String),
                 ("\"\\$x\"", String),
@@ -1087,7 +1443,7 @@ mod tests {
         assert_eq!(
             styles("export PATH=\"$HOME/bin:$PATH\" EDITOR", None),
             [
-                ("export", Command),
+                ("export", Builtin),
                 ("PATH=", Variable),
                 ("\"", String),
                 ("$HOME", Variable),
@@ -1114,16 +1470,12 @@ mod tests {
         assert_eq!(
             styles("greet() { echo hi }", None),
             [
-                ("greet", Command),
+                ("greet", Function),
                 ("()", Operator),
                 ("{", Keyword),
-                ("echo", Command),
+                ("echo", Builtin),
                 ("}", Keyword),
             ]
-        );
-        assert_eq!(
-            styles("function greet {", None),
-            [("function", Keyword), ("greet", Command), ("{", Keyword)]
         );
     }
 
@@ -1167,41 +1519,32 @@ mod tests {
 
     #[test]
     fn converts_spans_to_zsh_highlights_in_characters_not_bytes() {
-        let text = "echo 😀 | grep x";
+        let text = "echo 😀 | ll x";
         let spans = [
+            Span::new(0, 4, Builtin),
+            Span::new(10, 11, Operator),
+            Span::new(12, 14, Alias),
             Span {
-                start: 0,
-                end: 4,
-                style: Command,
-            },
-            Span {
-                start: 10,
-                end: 11,
-                style: Operator,
-            },
-            Span {
-                start: 12,
-                end: 16,
-                style: Command,
+                underline: true,
+                ..Span::new(15, 16, Plain)
             },
         ];
         assert_eq!(
             zsh_highlights(text, &spans),
-            "0 4 fg=4\n7 8 fg=8\n9 13 fg=4"
+            "0 4 fg=6\n7 8 fg=8\n9 11 fg=4,bold\n12 13 underline"
         );
     }
 
     #[test]
     fn highlights_multibyte_text_with_char_offsets_for_zsh() {
         let text = "echo ä 😀 | grep x";
-        let spans = highlight(text, lookup, None);
         assert_eq!(
             styles(text, None),
-            [("echo", Command), ("|", Operator), ("grep", Command)]
+            [("echo", Builtin), ("|", Operator), ("grep", Command)]
         );
         assert_eq!(
-            zsh_highlights(text, &spans),
-            "0 4 fg=4\n9 10 fg=8\n11 15 fg=4"
+            zsh_highlights(text, &spans(text, None)),
+            "0 4 fg=6\n9 10 fg=8\n11 15 fg=4"
         );
     }
 
@@ -1210,7 +1553,7 @@ mod tests {
         assert_eq!(
             styles("echo \\ä \"ö $ü\" $Ü ${ä}", None),
             [
-                ("echo", Command),
+                ("echo", Builtin),
                 ("\"ö $ü\"", String),
                 ("$", Variable),
                 ("${ä}", Variable),
@@ -1242,19 +1585,13 @@ mod tests {
             ")",
             ";;",
             "ä|ö",
+            "\"`",
+            "$(\"",
+            "{ $(",
+            "x=(\"",
         ] {
-            for cursor in [None, Some(text.len())] {
-                let spans = highlight(text, lookup, cursor);
-                for span in &spans {
-                    assert!(span.start < span.end && span.end <= text.len(), "{text:?}");
-                    assert!(text.is_char_boundary(span.start) && text.is_char_boundary(span.end));
-                }
-                for pair in spans.windows(2) {
-                    assert!(
-                        pair[0].end <= pair[1].start,
-                        "overlapping spans in {text:?}"
-                    );
-                }
+            for cursor in [None, Some(0), Some(text.len())] {
+                spans(text, cursor);
             }
         }
     }
@@ -1263,28 +1600,25 @@ mod tests {
     fn never_panics_or_overlaps_on_random_input() {
         const PIECES: &[&str] = &[
             " ", "\n", "\t", "a", "ä", "😀", "1", "2", "-", "=", "$", "{", "}", "(", ")", "[[",
-            "]]", "'", "\"", "`", "\\", "|", "&", ";", "<", ">", "#", "*", "if", "do", "in",
-            "case", "for", "esac", "EOF", "<<",
+            "]]", "'", "\"", "`", "\\", "|", "&", ";", "<", ">", "#", "*", "if", "fi", "do",
+            "done", "in", "case", "for", "esac", "EOF", "<<", "src", "/",
         ];
         let mut seed = 0x2545_f491_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seed >> 33
+        };
         for _ in 0..20_000 {
             let mut text = std::string::String::new();
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            for _ in 0..(seed >> 60) + 1 {
-                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                text += PIECES[(seed >> 33) as usize % PIECES.len()];
+            for _ in 0..next() % 16 + 1 {
+                text += PIECES[next() as usize % PIECES.len()];
             }
-            let spans = highlight(&text, lookup, Some(text.len()));
-            for span in &spans {
-                assert!(span.start < span.end && span.end <= text.len(), "{text:?}");
-                assert!(text.is_char_boundary(span.start) && text.is_char_boundary(span.end));
+            let mut cursor = next() as usize % (text.len() + 1);
+            while !text.is_char_boundary(cursor) {
+                cursor -= 1;
             }
-            for pair in spans.windows(2) {
-                assert!(
-                    pair[0].end <= pair[1].start,
-                    "overlapping spans in {text:?}"
-                );
-            }
+            spans(&text, Some(cursor));
+            spans(&text, None);
         }
     }
 

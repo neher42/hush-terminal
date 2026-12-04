@@ -12,7 +12,7 @@
 (( ${+__hush_loaded} )) && return 0
 typeset -g __hush_loaded=1
 typeset -gi __hush_running=0
-typeset -g __hush_reported_path= __hush_reported_names=
+typeset -g __hush_reported_path= __hush_reported_aliases= __hush_reported_functions=
 
 __hush_osc() {
   builtin printf '\e]%s\a' "$1"
@@ -40,11 +40,16 @@ __hush_report_meta() {
     __hush_reported_path=$PATH
     __hush_osc "7777;path=$PATH"
   fi
+  local names="${(j: :)${(@k)aliases}}"
+  if [[ $names != $__hush_reported_aliases ]]; then
+    __hush_reported_aliases=$names
+    __hush_osc "7777;aliases=$names"
+  fi
   # Skip _/- prefixed functions (completion internals).
-  local names="${(j: :)${(@k)aliases}} ${(j: :)${(@)${(@k)functions}:#[_-]*}}"
-  if [[ $names != $__hush_reported_names ]]; then
-    __hush_reported_names=$names
-    __hush_osc "7777;names=$names"
+  names="${(j: :)${(@)${(@k)functions}:#[_-]*}}"
+  if [[ $names != $__hush_reported_functions ]]; then
+    __hush_reported_functions=$names
+    __hush_osc "7777;functions=$names"
   fi
 }
 

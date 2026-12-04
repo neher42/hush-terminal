@@ -100,9 +100,25 @@ fn styled(text: &str, spans: &[Span]) -> String {
         let end = span.end.max(start);
         out += &sanitize(&text[pos..start]);
         let chunk = sanitize(&text[start..end]);
-        match span.style.color() {
-            Some(color) => out += &format!("{ESC}{}m{chunk}{ESC}0m", sgr(color)),
-            None => out += &chunk,
+        let mut codes = Vec::new();
+        if span.style.bold() {
+            codes.push(1);
+        }
+        if span.underline {
+            codes.push(4);
+        }
+        if let Some(color) = span.style.color() {
+            codes.push(sgr(color));
+        }
+        if codes.is_empty() {
+            out += &chunk;
+        } else {
+            let codes = codes
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(";");
+            out += &format!("{ESC}{codes}m{chunk}{ESC}0m");
         }
         pos = end;
     }
@@ -145,24 +161,22 @@ mod tests {
     #[test]
     fn redraws_from_the_start_and_places_the_cursor() {
         let spans = [
+            Span::new(0, 2, Style::Alias),
+            Span::new(3, 6, Style::Flag),
             Span {
-                start: 0,
-                end: 2,
-                style: Style::Command,
-            },
-            Span {
-                start: 3,
-                end: 6,
-                style: Style::Flag,
+                underline: true,
+                ..Span::new(7, 10, Style::Plain)
             },
         ];
         let out = render_command_line(&RenderInput {
             spans: &spans,
-            ..input("ls -la", 2, 10, 80)
+            ..input("ll -la src", 2, 10, 80)
         });
         assert_eq!(
             out.sequence,
-            format!("{ESC}11G{ESC}J{ESC}34mls{ESC}0m {ESC}35m-la{ESC}0m{ESC}13G")
+            format!(
+                "{ESC}11G{ESC}J{ESC}1;34mll{ESC}0m {ESC}35m-la{ESC}0m {ESC}4msrc{ESC}0m{ESC}13G"
+            )
         );
         assert_eq!(out.cursor, Cell { row: 0, col: 12 });
     }
@@ -206,11 +220,7 @@ mod tests {
     #[test]
     fn places_the_cursor_by_display_columns_in_multibyte_text() {
         let text = "ä😀x";
-        let spans = [Span {
-            start: 0,
-            end: 6,
-            style: Style::String,
-        }];
+        let spans = [Span::new(0, 6, Style::String)];
         let out = render_command_line(&RenderInput {
             spans: &spans,
             ..input(text, 6, 2, 80)

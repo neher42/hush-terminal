@@ -381,9 +381,17 @@ impl Workspace {
         if after == before {
             return;
         }
-        if (after.appearance, after.font, after.font_size)
-            != (before.appearance, before.font, before.font_size)
-        {
+        if (
+            after.appearance,
+            after.font,
+            after.font_size,
+            after.syntax_highlighting,
+        ) != (
+            before.appearance,
+            before.font,
+            before.font_size,
+            before.syntax_highlighting,
+        ) {
             self.apply_look(cx);
         }
         if after.pinned_folders != before.pinned_folders {
@@ -833,6 +841,7 @@ fn look_for(settings: &Settings, system_dark: bool) -> Look {
         font: gpui::font(settings.font.family()),
         font_size: px(settings.font_size),
         palette: palette_for(settings.appearance, system_dark),
+        syntax_highlighting: settings.syntax_highlighting,
     }
 }
 
