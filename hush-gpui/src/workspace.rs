@@ -1,17 +1,17 @@
 //! A window, which is one tab: the title bar, the sidebar and the terminals.
 //! Tabs are macOS window tabs, in macOS's tab bar (see tabs.rs).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, rgb, size, App, Axis, Bounds, ClipboardItem, Context, DisplayId,
-    Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels, Point, SharedString, Size, Subscription,
-    SystemWindowTabController, Task, TitlebarOptions, Window, WindowAppearance, WindowBounds,
-    WindowOptions,
+    div, point, prelude::*, px, relative, rgb, size, AnyElement, App, Axis, Bounds, ClipboardItem,
+    Context, DisplayId, DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight, Hsla,
+    KeyDownEvent, Pixels, Point, SharedString, Size, Subscription, SystemWindowTabController, Task,
+    TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
 };
 use hush_complete::paths::display_path;
 use hush_complete::HistoryStore;
@@ -22,17 +22,20 @@ use crate::colors::{Palette, DARK, LIGHT};
 use crate::icons::Icon;
 use crate::native_tooltip;
 use crate::native_tooltip::native_tooltip;
-use crate::panes::Pane;
+use crate::panes::{Edge, Layout, Pane, Resize, Terminal};
 use crate::settings::{Appearance, CurrentSettings, Settings, SettingsFile, DEFAULT_FONT_SIZE};
 use crate::settings_panel::{self, PanelState};
 use crate::sidebar::{self, ContextMenu, PathCommand, Sidebar, SidebarEvent};
 use crate::tabs::{self, NativeWindow, TABBING_ID};
 use crate::ui::{self, UI_FONT};
-use crate::view::{Look, TerminalEvent, TerminalView};
+use crate::view::{self, Look, TerminalEvent, TerminalView};
 
 /// Room for the traffic lights.
 const TRAFFIC_LIGHTS: f32 = 78.;
 const TOAST_TIME: Duration = Duration::from_millis(1600);
+/// Letting a terminal go this close to an edge of the terminals puts it along
+/// the whole edge, not next to the one terminal under the pointer.
+const ALONG_EDGE: f32 = 32.;
 const WINDOW_SIZE: Size<Pixels> = size(px(1100.), px(700.));
 /// What all windows share. The settings themselves are the `CurrentSettings` global.
 #[derive(Clone)]
@@ -119,7 +122,55 @@ pub struct Workspace {
     /// While this window, alone in its tab bar, is moved by its title bar: to see
     /// where it is let go.
     watching_move: bool,
+    /// Where a dragged terminal goes if let go now.
+    drop_target: Option<DropTarget>,
+    /// Where the terminals are drawn.
+    pane_area: Cell<Bounds<Pixels>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Where a terminal dragged by its handle goes.
+#[derive(Clone, PartialEq)]
+enum DropTarget {
+    /// At this side of a terminal, sharing its space.
+    Next(Entity<TerminalView>, Edge),
+    /// Along this side of all the terminals.
+    Along(Edge),
+}
+
+/// A terminal dragged by its handle.
+struct PaneDrag {
+    view: Entity<TerminalView>,
+    title: SharedString,
+    palette: &'static Palette,
+}
+
+/// What follows the pointer while a terminal is dragged.
+struct PaneDragPreview {
+    title: SharedString,
+    palette: &'static Palette,
+}
+
+impl Render for PaneDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(8.))
+            .bg(rgb(p.chrome))
+            .border_1()
+            .border_color(rgb(p.line))
+            .shadow_md()
+            .font_family(UI_FONT)
+            .text_size(px(12.5))
+            .text_color(rgb(p.foreground))
+            .child(grip_dots(p))
+            .child(self.title.clone())
+    }
 }
 
 impl Workspace {
@@ -164,7 +215,8 @@ impl Workspace {
             }),
         ];
         let look = look_for(&settings, system_dark);
-        let (focused, panes) = Self::new_terminal(&shared, look, &cwd, run, window, cx);
+        let (focused, terminal) = Self::new_terminal(&shared, look, &cwd, run, window, cx);
+        let panes = Layout::Leaf(terminal);
         let mut workspace = Self {
             shared,
             home,
@@ -178,6 +230,8 @@ impl Workspace {
             toast: None,
             system_dark,
             watching_move: false,
+            drop_target: None,
+            pane_area: Cell::default(),
             _subscriptions: subscriptions,
         };
         // Closing with the window's close button: the other tabs drop this one.
@@ -208,11 +262,11 @@ impl Workspace {
         run: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Entity<TerminalView>, Pane) {
+    ) -> (Entity<TerminalView>, Terminal) {
         let (pty, history) = (shared.pty.clone(), shared.history.clone());
         let view = cx.new(|cx| TerminalView::new(pty, cwd, history, look, run, cx));
         let events = cx.subscribe_in(&view, window, Self::on_terminal_event);
-        (view.clone(), Pane::terminal(view, events))
+        (view.clone(), Terminal::new(view, events))
     }
 
     /// Opens a tab after this one, in `cwd`.
@@ -229,8 +283,12 @@ impl Workspace {
         let target = self.focused.clone();
         let cwd = target.read(cx).cwd().to_owned();
         let look = self.look();
-        let (view, pane) = Self::new_terminal(&self.shared, look, &cwd, None, window, cx);
-        self.panes.split(&target, axis, pane);
+        let (view, terminal) = Self::new_terminal(&self.shared, look, &cwd, None, window, cx);
+        let edge = match axis {
+            Axis::Horizontal => Edge::Right,
+            Axis::Vertical => Edge::Bottom,
+        };
+        self.panes.split(&target, edge, terminal);
         self.focus_pane(view, window, cx);
     }
 
@@ -517,6 +575,119 @@ impl Workspace {
         }
     }
 
+    /// A terminal dragged over `over`: where it would go.
+    fn pane_drag_moved(
+        &mut self,
+        over: &Entity<TerminalView>,
+        event: &DragMoveEvent<PaneDrag>,
+        cx: &mut Context<Self>,
+    ) {
+        let (pointer, bounds) = (event.event.position, event.bounds);
+        if !bounds.contains(&pointer) {
+            return;
+        }
+        let dragged = &event.drag(cx).view;
+        let target = if let Some(edge) = along_edge(self.pane_area.get(), pointer) {
+            Some(DropTarget::Along(edge))
+        } else if dragged == over {
+            None
+        } else {
+            Some(DropTarget::Next(
+                over.clone(),
+                Edge::nearest(bounds, pointer),
+            ))
+        };
+        if self.drop_target != target {
+            self.drop_target = target;
+            cx.notify();
+        }
+    }
+
+    /// A terminal let go over the terminals goes where the drop zone showed.
+    fn pane_dropped(&mut self, drag: &PaneDrag, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.drop_target.take() else {
+            return;
+        };
+        if !self.panes.contains(&drag.view) {
+            return;
+        }
+        let moved = match target {
+            DropTarget::Next(next_to, edge) => self.panes.move_next_to(&drag.view, &next_to, edge),
+            DropTarget::Along(edge) => self.panes.move_to_edge(&drag.view, edge),
+        };
+        if moved {
+            self.focus_pane(drag.view.clone(), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The terminals, with a handle to drag each by when there are several, and
+    /// where a dragged one would go.
+    fn render_panes(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
+        let several = self.panes.leaves().len() > 1;
+        let dragging = cx.has_active_drag();
+        let drop_target = self.drop_target.clone().filter(|_| dragging);
+        let ws = cx.entity().downgrade();
+        let resize: Resize = Rc::new(move |path, index, at, min, _, cx| {
+            let _ = ws.update(cx, |ws, cx| {
+                ws.panes.set_divider(path, index, at, min);
+                cx.notify();
+            });
+        });
+        let mut terminal = |view: &Entity<TerminalView>| {
+            let clicked = view.clone();
+            let over = view.clone();
+            let group = SharedString::from(format!("pane-{}", view.entity_id()));
+            let zone = match &drop_target {
+                Some(DropTarget::Next(target, edge)) if target == view => Some(*edge),
+                _ => None,
+            };
+            div()
+                .size_full()
+                .relative()
+                .group(group.clone())
+                // Clicking a terminal focuses it; the window follows along.
+                .capture_any_mouse_down(cx.listener(move |ws, _, window, cx| {
+                    if ws.active_view() != &clicked {
+                        ws.focus_pane(clicked.clone(), window, cx);
+                    }
+                }))
+                .on_drag_move::<PaneDrag>(
+                    cx.listener(move |ws, event, _, cx| ws.pane_drag_moved(&over, event, cx)),
+                )
+                .child(view.clone())
+                .when(several, |el| {
+                    let title = SharedString::from(view.read(cx).title());
+                    el.child(pane_handle(view, title, group, p))
+                })
+                .children(zone.map(|edge| drop_zone(edge, 0.5, p)))
+                .into_any_element()
+        };
+        let panes = self.panes.render(p, &mut terminal, &resize);
+        let along = match &drop_target {
+            Some(DropTarget::Along(edge)) => Some((*edge, self.panes.edge_share(*edge))),
+            _ => None,
+        };
+        div()
+            .size_full()
+            .relative()
+            .on_drag_move::<PaneDrag>(cx.listener(|ws, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                ws.pane_area.set(event.bounds);
+                // Off the terminals: nowhere to go.
+                if !event.bounds.contains(&event.event.position) && ws.drop_target.is_some() {
+                    ws.drop_target = None;
+                    cx.notify();
+                }
+            }))
+            .on_drop(
+                cx.listener(|ws, drag: &PaneDrag, window, cx| ws.pane_dropped(drag, window, cx)),
+            )
+            .child(panes)
+            .children(along.map(|(edge, share)| drop_zone(edge, share, p)))
+            .into_any_element()
+    }
+
     /// A lone window let go over another window's title bar joins its tab bar.
     /// macOS only takes a tab dropped on a tab bar, and hides the tab bar of a
     /// window with one tab, so two lone windows couldn't otherwise be put together.
@@ -686,17 +857,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
-        // Clicking a terminal focuses it; the window follows along.
-        let panes = self.panes.render(p, &|view| {
-            let clicked = view.clone();
-            div()
-                .size_full()
-                .capture_any_mouse_down(cx.listener(move |ws, _, window, cx| {
-                    if ws.active_view() != &clicked {
-                        ws.focus_pane(clicked.clone(), window, cx);
-                    }
-                }))
-        });
+        let panes = self.render_panes(cx);
         let settings = self.settings_focus.clone().map(|focus| {
             div()
                 .track_focus(&focus)
@@ -815,6 +976,93 @@ fn place_from(window: &Window, offset: Point<Pixels>, cx: &App) -> Place {
             bounds: Bounds::new(bounds.origin + offset, WINDOW_SIZE),
         },
         _ => Place::Centered,
+    }
+}
+
+/// The side of `area` that `pointer` is close to, if any.
+fn along_edge(area: Bounds<Pixels>, pointer: Point<Pixels>) -> Option<Edge> {
+    if !area.contains(&pointer) {
+        return None;
+    }
+    [
+        (pointer.x - area.left(), Edge::Left),
+        (area.right() - pointer.x, Edge::Right),
+        (pointer.y - area.top(), Edge::Top),
+        (area.bottom() - pointer.y, Edge::Bottom),
+    ]
+    .into_iter()
+    .map(|(distance, edge)| (f32::from(distance), edge))
+    .filter(|(distance, _)| *distance < ALONG_EDGE)
+    .min_by(|a, b| a.0.total_cmp(&b.0))
+    .map(|(_, edge)| edge)
+}
+
+/// Three dots, the handle's grip.
+fn grip_dots(p: &Palette) -> impl IntoElement {
+    div()
+        .flex()
+        .gap(px(2.))
+        .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(rgb(p.muted))))
+}
+
+/// The handle at the top of a terminal, shown while the pointer is over it, to
+/// drag the terminal elsewhere: three dots in the padding above the first line,
+/// so it never covers any text.
+fn pane_handle(
+    view: &Entity<TerminalView>,
+    title: SharedString,
+    group: SharedString,
+    p: &'static Palette,
+) -> impl IntoElement {
+    let drag = PaneDrag {
+        view: view.clone(),
+        title,
+        palette: p,
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .id(ElementId::Name(
+                    format!("pane-handle-{}", view.entity_id()).into(),
+                ))
+                .h(px(view::PADDING))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .cursor_grab()
+                .occlude()
+                .invisible()
+                .group_hover(group, |style| style.visible())
+                .child(grip_dots(p))
+                .on_drag(drag, |drag, _, _, cx| {
+                    cx.new(|_| PaneDragPreview {
+                        title: drag.title.clone(),
+                        palette: drag.palette,
+                    })
+                }),
+        )
+}
+
+/// Where a dragged terminal would go: `share` of the space along `edge`.
+fn drop_zone(edge: Edge, share: f32, p: &Palette) -> impl IntoElement {
+    let accent: Hsla = rgb(p.accent).into();
+    let zone = div()
+        .absolute()
+        .bg(Hsla { a: 0.18, ..accent })
+        .border_2()
+        .border_color(Hsla { a: 0.6, ..accent })
+        .rounded(px(6.));
+    match edge {
+        Edge::Left => zone.top_0().bottom_0().left_0().w(relative(share)),
+        Edge::Right => zone.top_0().bottom_0().right_0().w(relative(share)),
+        Edge::Top => zone.left_0().right_0().top_0().h(relative(share)),
+        Edge::Bottom => zone.left_0().right_0().bottom_0().h(relative(share)),
     }
 }
 

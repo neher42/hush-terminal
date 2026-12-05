@@ -35,7 +35,8 @@ use crate::search_bar::{Marks, SearchBar};
 use crate::settings::CurrentSettings;
 use crate::terminal::{GridSize, Marker, Output, Terminal};
 
-const PADDING: f32 = 8.0;
+/// Space between the terminal's edges and its text.
+pub const PADDING: f32 = 8.0;
 /// How long to wait for zsh to redraw its prompt after a resize before drawing the
 /// command again ourselves.
 const REDRAW_FALLBACK: Duration = Duration::from_millis(250);
