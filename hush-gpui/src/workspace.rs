@@ -19,6 +19,7 @@ use hush_complete::HistoryStore;
 use hush_core::pty::PtyManager;
 
 use crate::actions::*;
+use crate::closing::{self, Closing};
 use crate::colors::{Palette, DARK, LIGHT};
 use crate::icons::Icon;
 use crate::native_tooltip;
@@ -235,10 +236,22 @@ impl Workspace {
             pane_area: Cell::default(),
             _subscriptions: subscriptions,
         };
-        // Closing with the window's close button: the other tabs drop this one.
-        window.on_window_should_close(cx, |_, cx| {
-            refresh_windows(cx);
-            true
+        // Closing with the window's close button: ask first while a command runs,
+        // then the other tabs drop this one.
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let running = this
+                .read_with(cx, |ws, cx| ws.running_commands(cx))
+                .unwrap_or_default();
+            if running.is_empty() {
+                refresh_windows(cx);
+                return true;
+            }
+            closing::confirm(Closing::Tab, &running, window, cx, |window, cx| {
+                window.remove_window();
+                refresh_windows(cx);
+            });
+            false
         });
         workspace.focus_pane(workspace.focused.clone(), window, cx);
         workspace
@@ -254,6 +267,15 @@ impl Workspace {
 
     fn active_view(&self) -> &Entity<TerminalView> {
         &self.focused
+    }
+
+    /// The commands still running in this tab's terminals.
+    pub fn running_commands(&self, cx: &App) -> Vec<String> {
+        self.panes
+            .views()
+            .iter()
+            .filter_map(|view| view.read(cx).running_command().map(str::to_owned))
+            .collect()
     }
 
     fn new_terminal(
@@ -822,14 +844,29 @@ impl Workspace {
         open_window(self.shared.clone(), cwd, None, place, cx);
     }
 
-    /// ⌘W closes the settings, the focused terminal, or the tab with its last terminal.
+    /// ⌘W closes the settings, the focused terminal, or the tab with its last
+    /// terminal, asking first while a command runs in it.
     fn close(&mut self, _: &Close, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_focus.is_some() {
             self.close_settings(window, cx);
-        } else {
-            let view = self.active_view().clone();
-            self.close_pane(&view, window, cx);
+            return;
         }
+        let view = self.active_view().clone();
+        let closing = if self.panes.views().len() > 1 {
+            Closing::Terminal
+        } else {
+            Closing::Tab
+        };
+        let running: Vec<String> = view
+            .read(cx)
+            .running_command()
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        let this = cx.entity().downgrade();
+        closing::confirm(closing, &running, window, cx, move |window, cx| {
+            let _ = this.update(cx, |ws, cx| ws.close_pane(&view, window, cx));
+        });
     }
 
     fn copy_path(&mut self, _: &CopyPath, _window: &mut Window, cx: &mut Context<Self>) {
@@ -967,6 +1004,37 @@ impl Render for Workspace {
             .children(settings)
             .children(menu)
     }
+}
+
+/// ⌘Q quits, asking first while commands run in any tab.
+pub fn quit(cx: &mut App) {
+    // Deferred: the menu can send this while a window is busy, and a busy
+    // window can't be read.
+    cx.defer(ask_and_quit);
+}
+
+fn ask_and_quit(cx: &mut App) {
+    let windows: Vec<_> = cx
+        .windows()
+        .into_iter()
+        .filter_map(|handle| handle.downcast::<Workspace>())
+        .collect();
+    let running: Vec<String> = windows
+        .iter()
+        .filter_map(|handle| handle.read(cx).ok())
+        .flat_map(|ws| ws.running_commands(cx))
+        .collect();
+    let asking = cx
+        .active_window()
+        .and_then(|handle| handle.downcast::<Workspace>())
+        .or_else(|| windows.first().copied());
+    let Some(asking) = asking else {
+        cx.quit();
+        return;
+    };
+    let _ = asking.update(cx, |_, window, cx| {
+        closing::confirm(Closing::App, &running, window, cx, |_, cx| cx.quit());
+    });
 }
 
 /// A new window `offset` from this window's top left corner, on its display.

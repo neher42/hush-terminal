@@ -48,8 +48,8 @@ pub enum EditorCommand {
 }
 
 /// Returns `None` for keys the editor leaves to the terminal. Shortcuts owned
-/// by the app menu (cmd-a, cmd-k, alt-cmd-left/right) must stay `None` so the
-/// menu receives them.
+/// by the app menu (cmd-a, cmd-k, cmd-up/down, alt-cmd-left/right) must stay
+/// `None` so the menu receives them.
 pub fn resolve_key(key: &Key, menu_open: bool) -> Option<EditorCommand> {
     use Direction::{Backward, Forward};
     use EditorCommand::*;
@@ -99,8 +99,6 @@ pub fn resolve_key(key: &Key, menu_open: bool) -> Option<EditorCommand> {
             }),
             "left" => Some(move_by(Unit::Line, Backward)),
             "right" => Some(move_by(Unit::Line, Forward)),
-            "up" => Some(move_by(Unit::All, Backward)),
-            "down" => Some(move_by(Unit::All, Forward)),
             "enter" => Some(Newline),
             _ => None,
         };

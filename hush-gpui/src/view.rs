@@ -5,14 +5,13 @@ use std::time::Duration;
 
 use alacritty_terminal::event::Event;
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::index::{Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use futures::StreamExt;
 use gpui::{
     div, point, prelude::*, px, size, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle,
-    Font, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollWheelEvent, SharedString, Task, Window,
+    Font, KeyDownEvent, MouseButton, Pixels, SharedString, Task, Window,
 };
 use hush_complete::paths::{base_name, shell_path};
 use hush_complete::{CommandCatalog, FolderCheck, HistoryStore, PathCheck, Place};
@@ -29,11 +28,16 @@ use crate::blocks::{self, Block, BlockLog};
 use crate::colors::Palette;
 use crate::element::{Geometry, TerminalElement};
 use crate::keys::{self, Mods};
+use crate::links::{Link, LinkFinder};
+use crate::mouse;
 use crate::popup;
 use crate::prompt::{Env, PromptEditor, Submitted};
 use crate::search_bar::{Marks, SearchBar};
 use crate::settings::CurrentSettings;
 use crate::terminal::{GridSize, Marker, Output, Terminal};
+
+mod pointer;
+mod scrollback;
 
 /// Space between the terminal's edges and its text.
 pub const PADDING: f32 = 8.0;
@@ -99,6 +103,13 @@ pub struct TerminalView {
     pub(crate) search: Option<SearchBar>,
     /// Text an input method or dead key is still composing, drawn at the cursor.
     marked_text: Option<String>,
+    links: LinkFinder,
+    /// The link under the mouse while ⌘ is held, drawn underlined.
+    pub(crate) link: Option<Link>,
+    /// The button held while the running program has the mouse, and the cell
+    /// it last heard about.
+    mouse_owner: Option<mouse::Button>,
+    reported_cell: Option<mouse::Cell>,
 }
 
 impl TerminalView {
@@ -171,6 +182,10 @@ impl TerminalView {
             pending_run: run,
             search: None,
             marked_text: None,
+            links: LinkFinder::default(),
+            link: None,
+            mouse_owner: None,
+            reported_cell: None,
         }
     }
 
@@ -182,9 +197,14 @@ impl TerminalView {
         &self.cwd
     }
 
+    /// The command still running, while the shell isn't at its prompt.
+    pub fn running_command(&self) -> Option<&str> {
+        self.running.as_deref().filter(|_| !self.prompt.is_active())
+    }
+
     /// The running program's title, or the folder at the prompt.
     pub fn title(&self) -> String {
-        if let Some(running) = self.running.as_ref().filter(|_| !self.prompt.is_active()) {
+        if let Some(running) = self.running_command() {
             if let Some(title) = self.program_title.as_ref().filter(|t| !t.is_empty()) {
                 return title.clone();
             }
@@ -266,6 +286,17 @@ impl TerminalView {
             Output::Term(Event::ResetTitle) => {
                 self.program_title = None;
                 cx.emit(TerminalEvent::Changed);
+            }
+            // OSC 52, how tmux and vim over ssh copy. Reading the clipboard stays
+            // off (alacritty's default), so output can't see what you copied.
+            Output::Term(Event::ClipboardStore(_, text)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            // OSC 10/11 and friends: programs pick dark or light colors from these.
+            Output::Term(Event::ColorRequest(index, reply)) => {
+                if let Some(color) = self.palette.rgb_at(index) {
+                    self.terminal.write(reply(color).as_bytes());
+                }
             }
             Output::Term(_) => {}
             Output::Exit => cx.emit(TerminalEvent::Exited),
@@ -412,23 +443,6 @@ impl TerminalView {
     /// What to highlight for the find bar.
     pub(crate) fn search_marks(&self) -> Option<Marks> {
         self.search.as_ref()?.marks()
-    }
-
-    /// Finds the block under the mouse. Returns whether it changed.
-    pub(crate) fn update_hover(&mut self) -> bool {
-        let hovered = self.mouse.and_then(|position| {
-            let (point, _) = self.point_at(position)?;
-            let term = self.terminal.term.lock();
-            if term.mode().contains(TermMode::ALT_SCREEN) {
-                return None;
-            }
-            let block = blocks::block_at(&term, point.line)?;
-            let ran = self.blocks.get(block.id)?;
-            (!ran.command.is_empty()).then_some(block)
-        });
-        let changed = hovered != self.hovered;
-        self.hovered = hovered;
-        changed
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -603,128 +617,6 @@ impl TerminalView {
         }
     }
 
-    /// The grid cell under a window position, and which half of it.
-    fn point_at(&self, position: gpui::Point<Pixels>) -> Option<(Point, Side)> {
-        let g = self.geometry?;
-        let x = f32::from(position.x - g.origin.x) / f32::from(g.cell_width);
-        let y = f32::from(position.y - g.origin.y) / f32::from(g.line_height);
-        let col = x.max(0.0).min(f32::from(g.grid.cols) - 1.0);
-        let row = y.max(0.0).min(f32::from(g.grid.rows) - 1.0) as i32;
-        let side = if x - col.floor() > 0.5 {
-            Side::Right
-        } else {
-            Side::Left
-        };
-        let offset = self.terminal.term.lock().grid().display_offset() as i32;
-        Some((Point::new(Line(row - offset), Column(col as usize)), side))
-    }
-
-    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
-        self.pressed = true;
-        if self.prompt.menu_open() {
-            self.with_prompt(|prompt, env| {
-                prompt.close_menu();
-                prompt.render(env);
-            });
-        }
-        let Some((point, side)) = self.point_at(event.position) else {
-            return;
-        };
-        let kind = match event.click_count {
-            1 => None,
-            2 => Some(SelectionType::Semantic),
-            _ => Some(SelectionType::Lines),
-        };
-        let mut term = self.terminal.term.lock();
-        term.selection = kind.map(|kind| Selection::new(kind, point, side));
-        drop(term);
-        self.drag_start = kind.is_none().then_some((point, side));
-        cx.notify();
-    }
-
-    fn mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.mouse = Some(event.position);
-        if self.update_hover() {
-            cx.notify();
-        }
-        if event.pressed_button != Some(MouseButton::Left) || !self.pressed {
-            return;
-        }
-        let Some((point, side)) = self.point_at(event.position) else {
-            return;
-        };
-        let mut term = self.terminal.term.lock();
-        if term.selection.is_none() {
-            let Some((start, start_side)) = self.drag_start else {
-                return;
-            };
-            term.selection = Some(Selection::new(SelectionType::Simple, start, start_side));
-        }
-        if let Some(selection) = term.selection.as_mut() {
-            selection.update(point, side);
-        }
-        cx.notify();
-    }
-
-    fn mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.pressed) {
-            return;
-        }
-        self.drag_start = None;
-        let has_selection = self.terminal.term.lock().selection.is_some();
-        if has_selection {
-            self.with_prompt(|prompt, env| prompt.terminal_selection_changed(env));
-        } else if let Some((point, _)) = self.point_at(event.position) {
-            self.with_prompt(|prompt, env| {
-                prompt.terminal_selection_changed(env);
-                prompt.click(point, env);
-            });
-        }
-        cx.notify();
-    }
-
-    fn scroll(&mut self, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(g) = self.geometry else {
-            return;
-        };
-        let delta = f32::from(event.delta.pixel_delta(g.line_height).y);
-        let lines = delta / f32::from(g.line_height) + self.scroll_remainder;
-        self.scroll_remainder = lines.fract();
-        let lines = lines.trunc() as i32;
-        if lines == 0 {
-            return;
-        }
-        let mode = self.mode();
-        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
-            // Full screen programs like less scroll with the arrow keys.
-            let key = if lines > 0 { "up" } else { "down" };
-            let app_cursor = mode.contains(TermMode::APP_CURSOR);
-            if let Some(bytes) = keys::to_bytes(key, None, Mods::default(), app_cursor, false) {
-                self.terminal
-                    .write(&bytes.repeat(lines.unsigned_abs() as usize));
-            }
-        } else {
-            self.terminal
-                .term
-                .lock()
-                .scroll_display(Scroll::Delta(lines));
-            if let Some(search) = &self.search {
-                search.view_scrolled();
-            }
-        }
-        self.update_hover();
-        cx.notify();
-    }
-
-    fn hover_changed(&mut self, hovered: &bool, _window: &mut Window, cx: &mut Context<Self>) {
-        if !hovered {
-            self.mouse = None;
-            self.update_hover();
-            cx.notify();
-        }
-    }
-
     /// The grid's area in the window, and the bounds of one of its cells.
     fn cell_bounds(&self, cell: Point) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
         let g = self.geometry?;
@@ -775,7 +667,13 @@ impl Render for TerminalView {
         div()
             .id("terminal")
             .size_full()
-            .cursor_text()
+            .map(|el| {
+                if self.link.is_some() {
+                    el.cursor_pointer()
+                } else {
+                    el.cursor_text()
+                }
+            })
             .p(px(PADDING))
             .bg(self.palette.background())
             .track_focus(&self.focus)
@@ -790,11 +688,21 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::hide_find))
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_previous))
+            .on_action(cx.listener(Self::previous_command))
+            .on_action(cx.listener(Self::next_command))
+            .on_action(cx.listener(Self::scroll_to_top))
+            .on_action(cx.listener(Self::scroll_to_bottom))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::other_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::other_mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::other_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::other_mouse_up))
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .on_hover(cx.listener(Self::hover_changed))
+            .on_drop(cx.listener(Self::drop_paths))
             .child(
                 div()
                     .relative()

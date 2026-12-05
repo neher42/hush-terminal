@@ -52,6 +52,20 @@ fn head_of<T>(term: &Term<T>, line: Line) -> Option<u64> {
     }
 }
 
+/// The first line of every block, top to bottom.
+pub fn block_starts<T>(term: &Term<T>) -> Vec<Line> {
+    let mut starts = Vec::new();
+    let mut previous = None;
+    for line in (term.topmost_line().0..=term.bottommost_line().0).map(Line) {
+        let id = head_of(term, line);
+        if id.is_some() && id != previous {
+            starts.push(line);
+        }
+        previous = id;
+    }
+    starts
+}
+
 /// Where a block is in the grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Block {
@@ -214,6 +228,15 @@ mod tests {
             self.print(Some((Tag::Command, id)), command);
             self.print(None, &format!("\r\n{output}"));
         }
+    }
+
+    #[test]
+    fn lists_where_blocks_start() {
+        let mut s = Screen::new(20, 10);
+        s.block(1, "ls", "a\r\nb\r\n");
+        s.block(2, "true", "");
+        s.block(3, "pwd", "/tmp\r\n");
+        assert_eq!(block_starts(&s.term), [Line(0), Line(3), Line(4)]);
     }
 
     #[test]

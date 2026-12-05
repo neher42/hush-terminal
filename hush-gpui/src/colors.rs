@@ -1,4 +1,4 @@
-use alacritty_terminal::vte::ansi::{Color, NamedColor};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use gpui::{Hsla, Rgba};
 
 /// Same palettes as the web version (src/theme.ts).
@@ -91,6 +91,20 @@ impl Palette {
         })
     }
 
+    /// The color a program asks for with OSC 4, 10, 11 or 12: an xterm color
+    /// index, or alacritty's index for the foreground, background or cursor.
+    pub fn rgb_at(&self, index: usize) -> Option<Rgb> {
+        let rgb = match index {
+            0..=255 => self.indexed(index as u8),
+            i if i == NamedColor::Foreground as usize => self.foreground,
+            i if i == NamedColor::Background as usize => self.background,
+            i if i == NamedColor::Cursor as usize => self.cursor,
+            _ => return None,
+        };
+        let [_, r, g, b] = rgb.to_be_bytes();
+        Some(Rgb { r, g, b })
+    }
+
     pub fn background(&self) -> Hsla {
         hsla(self.background)
     }
@@ -159,4 +173,28 @@ fn hsla(rgb: u32) -> Hsla {
         a: 1.0,
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_color_queries() {
+        let rgb = |v: u32| {
+            let [_, r, g, b] = v.to_be_bytes();
+            Some(Rgb { r, g, b })
+        };
+        assert_eq!(
+            DARK.rgb_at(NamedColor::Background as usize),
+            rgb(DARK.background)
+        );
+        assert_eq!(
+            LIGHT.rgb_at(NamedColor::Foreground as usize),
+            rgb(LIGHT.foreground)
+        );
+        assert_eq!(DARK.rgb_at(1), rgb(DARK.ansi[1]));
+        assert_eq!(DARK.rgb_at(16), rgb(0x000000));
+        assert_eq!(DARK.rgb_at(NamedColor::DimBlack as usize), None);
+    }
 }

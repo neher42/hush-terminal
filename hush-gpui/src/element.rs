@@ -78,7 +78,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Frame {
-        let (font, font_size, palette, hovered, marked_text) = {
+        let (font, font_size, palette, hovered, marked_text, link) = {
             let view = self.view.read(cx);
             (
                 view.font.clone(),
@@ -86,6 +86,7 @@ impl Element for TerminalElement {
                 view.palette,
                 view.hovered,
                 view.marked_text().map(str::to_owned),
+                view.link.as_ref().map(|link| link.cells.clone()),
             )
         };
         let text_system = window.text_system().clone();
@@ -221,10 +222,12 @@ impl Element for TerminalElement {
             };
             let color = search.map_or_else(|| palette.resolve(fg), |(text, _)| text);
             let is_bold = cell.flags.contains(Flags::BOLD);
-            let underline = cell
-                .flags
-                .intersects(Flags::ALL_UNDERLINES)
-                .then(|| UnderlineStyle {
+            // The link under the mouse while ⌘ is held is underlined too.
+            let in_link = link
+                .as_ref()
+                .is_some_and(|cells| cells.contains(&indexed.point));
+            let underline =
+                (in_link || cell.flags.intersects(Flags::ALL_UNDERLINES)).then(|| UnderlineStyle {
                     thickness: px(1.),
                     color: Some(color),
                     wavy: cell.flags.contains(Flags::UNDERCURL),

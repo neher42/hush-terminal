@@ -39,6 +39,10 @@ actions!(
         NextTab,
         PreviousPane,
         NextPane,
+        ScrollToPreviousCommand,
+        ScrollToNextCommand,
+        ScrollToTop,
+        ScrollToBottom,
     ]
 );
 
@@ -75,6 +79,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-cmd-right", NextTab, None),
         KeyBinding::new("shift-cmd-[", PreviousTab, None),
         KeyBinding::new("shift-cmd-]", NextTab, None),
+        KeyBinding::new("cmd-up", ScrollToPreviousCommand, None),
+        KeyBinding::new("cmd-down", ScrollToNextCommand, None),
+        KeyBinding::new("cmd-home", ScrollToTop, None),
+        KeyBinding::new("cmd-end", ScrollToBottom, None),
         KeyBinding::new("cmd-[", PreviousPane, None),
         KeyBinding::new("cmd-]", NextPane, None),
     ]);
@@ -142,6 +150,11 @@ pub fn menus() -> Vec<Menu> {
                         MenuItem::action("Dark", AppearanceDark),
                     ],
                 }),
+                MenuItem::separator(),
+                MenuItem::action("Scroll to Previous Command", ScrollToPreviousCommand),
+                MenuItem::action("Scroll to Next Command", ScrollToNextCommand),
+                MenuItem::action("Scroll to Top", ScrollToTop),
+                MenuItem::action("Scroll to Bottom", ScrollToBottom),
                 MenuItem::separator(),
                 MenuItem::action("Bigger Text", BiggerText),
                 MenuItem::action("Smaller Text", SmallerText),

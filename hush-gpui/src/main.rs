@@ -1,11 +1,14 @@
 mod actions;
 mod block_bar;
 mod blocks;
+mod closing;
 mod colors;
 mod element;
 mod icons;
 mod input;
 mod keys;
+mod links;
+mod mouse;
 mod native_tooltip;
 mod panes;
 mod popup;
@@ -65,7 +68,7 @@ fn main() {
                 .expect("bundled fonts load");
             actions::bind_keys(cx);
             cx.set_menus(actions::menus());
-            cx.on_action(|_: &actions::Quit, cx| cx.quit());
+            cx.on_action(|_: &actions::Quit, cx| workspace::quit(cx));
             cx.on_action(|_: &actions::Hide, cx| cx.hide());
             cx.on_action(|_: &actions::HideOthers, cx| cx.hide_other_apps());
             cx.on_action(|_: &actions::ShowAll, cx| cx.unhide_other_apps());
