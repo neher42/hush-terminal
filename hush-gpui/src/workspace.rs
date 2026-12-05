@@ -10,8 +10,9 @@ use std::time::Duration;
 use gpui::{
     div, point, prelude::*, px, relative, rgb, size, AnyElement, App, Axis, Bounds, ClipboardItem,
     Context, DisplayId, DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, Pixels, Point, SharedString, Size, Subscription, SystemWindowTabController, Task,
-    TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
+    KeyDownEvent, MouseButton, Pixels, Point, SharedString, Size, Subscription,
+    SystemWindowTabController, Task, TitlebarOptions, Window, WindowAppearance, WindowBounds,
+    WindowOptions,
 };
 use hush_complete::paths::display_path;
 use hush_complete::HistoryStore;
@@ -1036,9 +1037,12 @@ fn pane_handle(
                 .flex()
                 .items_center()
                 .cursor_grab()
-                .occlude()
+                // Shown while the pointer is over the terminal, which it still is
+                // over the handle: occluding the terminal would hide the handle.
+                // Pressing the handle starts a drag, not a selection.
                 .invisible()
                 .group_hover(group, |style| style.visible())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(grip_dots(p))
                 .on_drag(drag, |drag, _, _, cx| {
                     cx.new(|_| PaneDragPreview {
