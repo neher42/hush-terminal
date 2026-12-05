@@ -4,6 +4,7 @@ mod blocks;
 mod colors;
 mod element;
 mod icons;
+mod input;
 mod keys;
 mod native_tooltip;
 mod panes;

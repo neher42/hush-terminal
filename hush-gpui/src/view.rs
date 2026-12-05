@@ -32,6 +32,7 @@ use crate::keys::{self, Mods};
 use crate::popup;
 use crate::prompt::{Env, PromptEditor, Submitted};
 use crate::search_bar::{Marks, SearchBar};
+use crate::settings::CurrentSettings;
 use crate::terminal::{GridSize, Marker, Output, Terminal};
 
 const PADDING: f32 = 8.0;
@@ -95,6 +96,8 @@ pub struct TerminalView {
     pending_run: Option<String>,
     /// The find bar, while it's open.
     pub(crate) search: Option<SearchBar>,
+    /// Text an input method or dead key is still composing, drawn at the cursor.
+    marked_text: Option<String>,
 }
 
 impl TerminalView {
@@ -166,6 +169,7 @@ impl TerminalView {
             redraw_fallback: None,
             pending_run: run,
             search: None,
+            marked_text: None,
         }
     }
 
@@ -453,11 +457,9 @@ impl TerminalView {
             if let Some(command) = resolve_key(&key, self.prompt.menu_open()) {
                 let submitted = self.with_prompt(|prompt, env| prompt.execute(command, env));
                 self.submitted(submitted);
-            } else if let Some(text) = keystroke.key_char.as_deref() {
-                if !m.control && !m.platform {
-                    let text = text.to_owned();
-                    self.with_prompt(|prompt, env| prompt.insert(&text, env));
-                }
+            } else if keystroke.key_char.is_some() && !m.control && !m.platform {
+                // Typed text comes back through macOS's text input (`commit_text`).
+                return;
             }
             self.watch_notice(cx);
             cx.stop_propagation();
@@ -469,21 +471,55 @@ impl TerminalView {
             return;
         }
         let app_cursor = self.mode().contains(TermMode::APP_CURSOR);
+        let option_as_meta = cx.global::<CurrentSettings>().0.option_as_meta;
         let mods = Mods {
             ctrl: m.control,
             alt: m.alt,
             shift: m.shift,
         };
+        // Typed text isn't handled here; it comes back through `commit_text`.
         if let Some(bytes) = keys::to_bytes(
             &keystroke.key,
             keystroke.key_char.as_deref(),
             mods,
             app_cursor,
+            option_as_meta,
         ) {
             self.terminal.term.lock().scroll_display(Scroll::Bottom);
             self.terminal.write(&bytes);
             cx.stop_propagation();
         }
+    }
+
+    /// Text from macOS's text input: typed, picked in an input method, or a
+    /// dead key's result.
+    pub(crate) fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.marked_text = None;
+        if !text.is_empty() {
+            if self.prompt.is_active() {
+                self.with_prompt(|prompt, env| prompt.insert(text, env));
+                self.watch_notice(cx);
+            } else {
+                self.terminal.term.lock().scroll_display(Scroll::Bottom);
+                self.terminal.write(text.as_bytes());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn marked_text(&self) -> Option<&str> {
+        self.marked_text.as_deref()
+    }
+
+    pub(crate) fn set_marked_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.marked_text = (!text.is_empty()).then(|| text.to_owned());
+        cx.notify();
+    }
+
+    /// The cursor's cell in the window.
+    pub(crate) fn cursor_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.cell_bounds(self.terminal.cursor())
+            .map(|(_, cell)| cell)
     }
 
     fn copy_selection(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
@@ -663,7 +699,7 @@ impl TerminalView {
             // Full screen programs like less scroll with the arrow keys.
             let key = if lines > 0 { "up" } else { "down" };
             let app_cursor = mode.contains(TermMode::APP_CURSOR);
-            if let Some(bytes) = keys::to_bytes(key, None, Mods::default(), app_cursor) {
+            if let Some(bytes) = keys::to_bytes(key, None, Mods::default(), app_cursor, false) {
                 self.terminal
                     .write(&bytes.repeat(lines.unsigned_abs() as usize));
             }

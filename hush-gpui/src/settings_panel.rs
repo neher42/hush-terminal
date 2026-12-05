@@ -100,6 +100,21 @@ pub fn render(state: PanelState, cx: &mut Context<Workspace>) -> AnyElement {
             )],
         ))
         .child(section(
+            "Keyboard",
+            false,
+            p,
+            // Off, Option types the characters macOS puts on it (like @ or { on
+            // many keyboards); on, programs like emacs get Option as Meta.
+            vec![row(
+                "Use Option as Meta key",
+                None,
+                p,
+                switch("option-meta", s.option_as_meta, p, cx, |s| {
+                    s.option_as_meta = !s.option_as_meta
+                }),
+            )],
+        ))
+        .child(section(
             "Sidebar",
             false,
             p,

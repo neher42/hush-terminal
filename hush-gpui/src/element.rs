@@ -9,6 +9,7 @@ use gpui::{
     TextRun, UnderlineStyle, Window,
 };
 
+use crate::input::TerminalInput;
 use crate::search::ScreenKey;
 use crate::terminal::GridSize;
 use crate::view::TerminalView;
@@ -31,6 +32,8 @@ pub struct Frame {
     lines: Vec<ShapedLine>,
     backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
     cursor: Option<Bounds<Pixels>>,
+    /// Text an input method is composing, and the cells it covers.
+    marked: Option<(ShapedLine, Bounds<Pixels>)>,
     line_height: Pixels,
 }
 
@@ -75,13 +78,14 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Frame {
-        let (font, font_size, palette, hovered) = {
+        let (font, font_size, palette, hovered, marked_text) = {
             let view = self.view.read(cx);
             (
                 view.font.clone(),
                 view.font_size,
                 view.palette,
                 view.hovered,
+                view.marked_text().map(str::to_owned),
             )
         };
         let text_system = window.text_system().clone();
@@ -253,14 +257,35 @@ impl Element for TerminalElement {
             .map(|(text, runs)| text_system.shape_line(text.into(), font_size, &runs, None))
             .collect();
         let cursor_row = cursor_point.line.0 + offset;
+        let cursor_origin = point(
+            bounds.origin.x + cell_width * cursor_point.column.0 as f32,
+            bounds.origin.y + line_height * cursor_row as f32,
+        );
+        // Composing text sits at the cursor, underlined, over what's there.
+        let marked = marked_text.map(|text| {
+            let color = palette.resolve(Color::Named(NamedColor::Foreground));
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                color,
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(color),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            };
+            let line = text_system.shape_line(text.into(), font_size, &[run], None);
+            let area = Bounds::new(cursor_origin, size(line.width, line_height));
+            (line, area)
+        });
         let cursor = (cursor_shape != CursorShape::Hidden
             && (0..i32::from(rows)).contains(&cursor_row))
         .then(|| {
+            let shift = marked.as_ref().map_or(px(0.), |(line, _)| line.width);
             Bounds::new(
-                point(
-                    bounds.origin.x + cell_width * cursor_point.column.0 as f32,
-                    bounds.origin.y + line_height * cursor_row as f32,
-                ),
+                point(cursor_origin.x + shift, cursor_origin.y),
                 size(px(2.), line_height),
             )
         });
@@ -268,6 +293,7 @@ impl Element for TerminalElement {
             lines,
             backgrounds,
             cursor,
+            marked,
             line_height,
         }
     }
@@ -291,6 +317,17 @@ impl Element for TerminalElement {
                 bounds.origin.y + frame.line_height * row as f32,
             );
             let _ = line.paint(origin, frame.line_height, window, cx);
+        }
+        if let Some((line, area)) = &frame.marked {
+            window.paint_quad(fill(*area, self.view.read(cx).palette.background()));
+            let _ = line.paint(area.origin, frame.line_height, window, cx);
+        }
+        let focus = self.view.read(cx).focus_handle().clone();
+        if focus.is_focused(window) {
+            let input = TerminalInput {
+                view: self.view.clone(),
+            };
+            window.handle_input(&focus, input, cx);
         }
         if let Some(cursor) = frame.cursor {
             let view = self.view.read(cx);

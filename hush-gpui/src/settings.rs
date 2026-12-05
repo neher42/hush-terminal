@@ -89,6 +89,8 @@ pub struct Settings {
     pub show_git_status: bool,
     /// Colors the command line while you type it.
     pub syntax_highlighting: bool,
+    /// Option sends Esc before the key (Meta) instead of typing its character.
+    pub option_as_meta: bool,
     /// Absolute paths, in the order they show in the sidebar.
     pub pinned_folders: Vec<String>,
 }
@@ -102,6 +104,7 @@ impl Default for Settings {
             sidebar_visible: true,
             show_git_status: true,
             syntax_highlighting: true,
+            option_as_meta: false,
             pinned_folders: Vec::new(),
         }
     }
@@ -146,6 +149,9 @@ impl Settings {
             syntax_highlighting: get("syntaxHighlighting")
                 .and_then(Value::as_bool)
                 .unwrap_or(defaults.syntax_highlighting),
+            option_as_meta: get("optionAsMeta")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.option_as_meta),
             pinned_folders: pinned,
         }
     }
@@ -229,6 +235,8 @@ mod tests {
         assert!(s.syntax_highlighting);
         assert_eq!(s.pinned_folders, ["/a", "/b"]);
         assert!(!Settings::from_json(r#"{"syntaxHighlighting": false}"#).syntax_highlighting);
+        assert!(!s.option_as_meta);
+        assert!(Settings::from_json(r#"{"optionAsMeta": true}"#).option_as_meta);
         assert_eq!(Settings::from_json("not json"), Settings::default());
     }
 
